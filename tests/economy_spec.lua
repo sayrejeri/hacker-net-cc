@@ -1,0 +1,48 @@
+local economy = dofile("hacker_net/game/economy.lua")
+
+local function equal(actual, expected, label)
+    if actual ~= expected then
+        error(("%s: expected %s, got %s"):format(label, tostring(expected), tostring(actual)))
+    end
+end
+
+local account = economy.newAccount("7", "Tester", 0)
+equal(account.data, 0, "new account data")
+equal(economy.clickValue(account), 1, "initial click value")
+
+local gained = economy.applyClick(account)
+equal(gained, 1, "first click gain")
+equal(account.data, 1, "first click balance")
+equal(account.lifetimeData, 1, "first click lifetime")
+equal(account.totalClicks, 1, "first click count")
+
+account.data = 25
+local bought, message = economy.buyCore(account, "script")
+equal(bought, true, message or "buy script core")
+equal(account.data, 0, "script core deduction")
+equal(account.cores.script, 1, "script core count")
+equal(economy.coreRate(account), 1, "script core rate")
+
+local produced = economy.applyProduction(account, 1)
+equal(produced, 1, "one second production")
+equal(account.data, 1, "production balance")
+
+account.data = economy.clickUpgradeCost(account)
+local upgraded = economy.buyUpgrade(account, "click")
+equal(upgraded, true, "buy click upgrade")
+equal(account.clickLevel, 1, "click upgrade level")
+equal(economy.clickValue(account), 2, "upgraded click value")
+
+account.data = economy.overclockCost(account)
+local overclocked = economy.buyUpgrade(account, "overclock")
+equal(overclocked, true, "buy overclock")
+equal(account.overclockLevel, 1, "overclock level")
+equal(economy.coreRate(account), 1.25, "overclocked core rate")
+
+local board = economy.leaderboard({
+    one = account,
+    two = economy.newAccount("8", "Other", 0),
+}, 10)
+equal(board[1].name, "Tester", "leaderboard order")
+
+print("economy_spec.lua: all tests passed")

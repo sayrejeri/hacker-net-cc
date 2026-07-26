@@ -1,0 +1,64 @@
+local common = dofile("/hacker_net/lib/common.lua")
+local version = dofile("/hacker_net/version.lua")
+
+local updater = {}
+
+local function download(url)
+    if not http then
+        return nil, "HTTP API is disabled"
+    end
+    local response, err = http.get(url, nil, true)
+    if not response then
+        return nil, err or "Download failed"
+    end
+    local body = response.readAll()
+    response.close()
+    if not body or body == "" then
+        return nil, "Downloaded file was empty"
+    end
+    return body
+end
+
+function updater.check()
+    local separator = common.VERSION_URL:find("?", 1, true) and "&" or "?"
+    local body, err = download(common.VERSION_URL .. separator .. "t=" .. tostring(common.now()))
+    if not body then
+        return nil, err
+    end
+    local remote = body:match("([%d%.]+)")
+    if not remote then
+        return nil, "Remote version was invalid"
+    end
+    return {
+        current = version.version,
+        remote = remote,
+        available = common.compareVersions(version.version, remote) < 0,
+    }
+end
+
+function updater.install(role)
+    local separator = common.INSTALLER_URL:find("?", 1, true) and "&" or "?"
+    local body, err = download(common.INSTALLER_URL .. separator .. "t=" .. tostring(common.now()))
+    if not body then
+        return false, err
+    end
+
+    local path = "/hacker_net/.updater.lua"
+    local handle = fs.open(path, "w")
+    if not handle then
+        return false, "Could not write updater"
+    end
+    handle.write(body)
+    handle.close()
+
+    local ok = shell.run(path, role, "--update")
+    if fs.exists(path) then
+        fs.delete(path)
+    end
+    if not ok then
+        return false, "Installer reported a failure"
+    end
+    return true
+end
+
+return updater

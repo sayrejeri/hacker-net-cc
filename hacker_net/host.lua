@@ -1,0 +1,589 @@
+local common = dofile("/hacker_net/lib/common.lua")
+local economy = dofile("/hacker_net/game/economy.lua")
+local storage = dofile("/hacker_net/lib/storage.lua")
+local updater = dofile("/hacker_net/lib/updater.lua")
+local version = dofile("/hacker_net/version.lua")
+
+local config, configError = common.loadConfig()
+if not config or config.role ~= "host" then
+    printError("This computer is not configured as a Hacker Net host.")
+    print(configError or "Run /hacker_net/configure.lua host")
+    return
+end
+
+local modemNames = common.openAllModems()
+if #modemNames == 0 then
+    printError("Attach an Ender Modem or Wireless Modem before starting Hacker Net.")
+    return
+end
+
+if config.requireBackupDisk and #storage.backupMounts() == 0 then
+    printError("A backup floppy labeled " .. storage.BACKUP_LABEL .. " is required.")
+    print("Insert one and restart, or change the host configuration.")
+    return
+end
+
+local state, loadedFrom = storage.load()
+if not state then
+    state = {
+        schema = 1,
+        saveCounter = 0,
+        accounts = {},
+        paused = false,
+        totalGenerated = 0,
+        createdAt = common.now(),
+    }
+    loadedFrom = "new state"
+end
+
+state.schema = 1
+state.accounts = type(state.accounts) == "table" and state.accounts or {}
+state.paused = state.paused == true
+state.totalGenerated = tonumber(state.totalGenerated) or 0
+for id, account in pairs(state.accounts) do
+    account.id = tostring(id)
+    economy.normalizeAccount(account)
+end
+
+local hostname = config.hostname or common.DEFAULT_HOSTNAME
+pcall(rednet.unhost, common.PROTOCOL)
+local hosted, hostError = pcall(rednet.host, common.PROTOCOL, hostname)
+if not hosted then
+    printError("Could not host '" .. hostname .. "': " .. tostring(hostError))
+    return
+end
+
+local nativeTerm = term.current()
+local activeClients = {}
+local rateLimits = {}
+local hitboxes = {}
+local startedAt = os.clock()
+local sessionId = tostring(os.getComputerID()) .. ":" .. tostring(common.now())
+local running = true
+local rebootAfterExit = false
+local statusMessage = "Loaded " .. loadedFrom
+local lastSaveStatus = {
+    primary = "not saved yet",
+    mirrored = #storage.backupMounts(),
+    mirrorErrors = {},
+}
+
+local function activeClientCount()
+    local count = 0
+    local now = os.clock()
+    for id, entry in pairs(activeClients) do
+        if now - entry.lastSeen <= 8 then
+            count = count + 1
+        else
+            activeClients[id] = nil
+        end
+    end
+    return count
+end
+
+local function accountCount()
+    local count = 0
+    for _ in pairs(state.accounts) do
+        count = count + 1
+    end
+    return count
+end
+
+local function uniqueDisplayName(requested, senderId)
+    local base = common.sanitizeName(requested, "Node " .. tostring(senderId))
+    local lower = base:lower()
+    for id, account in pairs(state.accounts) do
+        if tostring(id) ~= tostring(senderId) and account.displayName:lower() == lower then
+            return (base:sub(1, 14) .. " #" .. tostring(senderId)):sub(1, 20)
+        end
+    end
+    return base
+end
+
+local function makeServerSnapshot()
+    return {
+        name = hostname,
+        version = version.version,
+        sessionId = sessionId,
+        paused = state.paused,
+        uptime = math.floor(os.clock() - startedAt),
+        activeClients = activeClientCount(),
+        accounts = accountCount(),
+        saveCounter = state.saveCounter or 0,
+        backupDisks = #storage.backupMounts(),
+        totalGenerated = state.totalGenerated,
+    }
+end
+
+local function sendPacket(recipient, kind, payload, requestId)
+    return rednet.send(recipient, common.packet(kind, payload, requestId), common.PROTOCOL)
+end
+
+local function sendSnapshot(recipient, requestId, notice)
+    local account = state.accounts[tostring(recipient)]
+    if not account then
+        return sendPacket(recipient, "error", {
+            message = "Account is not registered",
+            server = makeServerSnapshot(),
+        }, requestId)
+    end
+    return sendPacket(recipient, "snapshot", {
+        account = economy.snapshot(account),
+        leaderboard = economy.leaderboard(state.accounts, 10),
+        server = makeServerSnapshot(),
+        notice = notice,
+    }, requestId)
+end
+
+local function sendError(recipient, requestId, message)
+    return sendPacket(recipient, "error", {
+        message = message,
+        server = makeServerSnapshot(),
+    }, requestId)
+end
+
+local function persist()
+    if config.requireBackupDisk and #storage.backupMounts() == 0 then
+        return false, "Required backup disk is missing"
+    end
+    local saved, result = storage.save(state)
+    if saved then
+        lastSaveStatus = result
+        return true
+    end
+    return false, result and result.primary or "Unknown save failure"
+end
+
+local function hasSeenRequest(account, requestId)
+    return requestId and account.recentRequests[requestId] ~= nil
+end
+
+local function rememberRequest(account, requestId)
+    if not requestId then
+        return
+    end
+    account.recentRequests[requestId] = common.now()
+    account.recentRequestOrder[#account.recentRequestOrder + 1] = requestId
+    while #account.recentRequestOrder > 64 do
+        local oldest = table.remove(account.recentRequestOrder, 1)
+        account.recentRequests[oldest] = nil
+    end
+end
+
+local function mutate(recipient, requestId, mutation)
+    local key = tostring(recipient)
+    local account = state.accounts[key]
+    if not account then
+        sendError(recipient, requestId, "Reconnect to register your account")
+        return
+    end
+    if state.paused then
+        sendError(recipient, requestId, "Hacker Net is paused by the host")
+        return
+    end
+    if not requestId or requestId == "" then
+        sendError(recipient, requestId, "Missing request ID")
+        return
+    end
+    if hasSeenRequest(account, requestId) then
+        sendSnapshot(recipient, requestId, "Request already confirmed")
+        return
+    end
+
+    local before = common.deepCopy(state)
+    local ok, notice = mutation(account)
+    if not ok then
+        sendError(recipient, requestId, notice or "Request rejected")
+        return
+    end
+    rememberRequest(account, requestId)
+
+    local saved, saveError = persist()
+    if not saved then
+        state = before
+        state.paused = true
+        statusMessage = "SAVE FAILURE - GAME PAUSED"
+        sendError(recipient, requestId, "Save failed; no changes were applied: " .. tostring(saveError))
+        return
+    end
+
+    statusMessage = notice or "Transaction saved"
+    sendSnapshot(recipient, requestId, notice)
+end
+
+local function clickAllowed(senderId)
+    local now = os.clock()
+    local entry = rateLimits[senderId]
+    if not entry or now - entry.startedAt >= 1 then
+        rateLimits[senderId] = { startedAt = now, count = 1 }
+        return true
+    end
+    entry.count = entry.count + 1
+    return entry.count <= (tonumber(config.maxClicksPerSecond) or 15)
+end
+
+local function register(senderId, requestedName)
+    local key = tostring(senderId)
+    if state.accounts[key] then
+        state.accounts[key].lastSeenAt = common.now()
+        return true
+    end
+
+    local before = common.deepCopy(state)
+    state.accounts[key] = economy.newAccount(
+        key,
+        uniqueDisplayName(requestedName, senderId),
+        common.now()
+    )
+    local saved, saveError = persist()
+    if not saved then
+        state = before
+        state.paused = true
+        statusMessage = "SAVE FAILURE - GAME PAUSED"
+        return false, saveError
+    end
+    statusMessage = "Registered " .. state.accounts[key].displayName
+    return true
+end
+
+local function handleMessage(senderId, message, protocol)
+    if protocol ~= common.PROTOCOL or not common.isPacket(message) then
+        return
+    end
+
+    activeClients[senderId] = {
+        lastSeen = os.clock(),
+        version = message.payload.clientVersion,
+    }
+
+    if message.kind == "hello" then
+        local ok, err = register(senderId, message.payload.displayName)
+        if not ok then
+            sendError(senderId, message.requestId, "Could not create account: " .. tostring(err))
+            return
+        end
+        sendSnapshot(senderId, message.requestId)
+        return
+    end
+
+    local account = state.accounts[tostring(senderId)]
+    if not account then
+        sendError(senderId, message.requestId, "Send hello before making requests")
+        return
+    end
+    account.lastSeenAt = common.now()
+
+    if message.kind == "click" then
+        if not clickAllowed(senderId) then
+            sendError(senderId, message.requestId, "Click rate limit reached")
+            return
+        end
+        mutate(senderId, message.requestId, function(target)
+            local gained = economy.applyClick(target)
+            return true, "+" .. common.formatNumber(gained) .. " data"
+        end)
+    elseif message.kind == "buy_core" then
+        mutate(senderId, message.requestId, function(target)
+            return economy.buyCore(target, message.payload.coreId)
+        end)
+    elseif message.kind == "buy_upgrade" then
+        mutate(senderId, message.requestId, function(target)
+            return economy.buyUpgrade(target, message.payload.upgradeId)
+        end)
+    elseif message.kind == "sync" then
+        sendSnapshot(senderId, message.requestId)
+    else
+        sendError(senderId, message.requestId, "Unknown request")
+    end
+end
+
+local function broadcastSnapshots(notice)
+    for clientId in pairs(activeClients) do
+        if os.clock() - activeClients[clientId].lastSeen <= 8 then
+            sendSnapshot(clientId, nil, notice)
+        end
+    end
+end
+
+local function productionTick()
+    if state.paused then
+        return
+    end
+
+    -- Deliberately credit one configured tick only. We never compare wall-clock
+    -- timestamps, so unloaded/offline time cannot turn into catch-up income.
+    local seconds = tonumber(config.tickSeconds) or 1
+    local before = common.deepCopy(state)
+    local generated = 0
+    for _, account in pairs(state.accounts) do
+        generated = generated + economy.applyProduction(account, seconds)
+    end
+    if generated <= 0 then
+        return
+    end
+
+    state.totalGenerated = math.min(common.MAX_VALUE, state.totalGenerated + generated)
+    local saved, saveError = persist()
+    if not saved then
+        state = before
+        state.paused = true
+        statusMessage = "SAVE FAILURE - GAME PAUSED: " .. tostring(saveError)
+        broadcastSnapshots("Host save failed; production paused")
+        return
+    end
+    statusMessage = "Core tick saved +" .. common.formatNumber(generated)
+    broadcastSnapshots()
+end
+
+local function colorByName(name, fallback)
+    return colors[name] or fallback or colors.white
+end
+
+local function setHitbox(display, key, x1, y1, x2, y2)
+    hitboxes[display] = hitboxes[display] or {}
+    hitboxes[display][#hitboxes[display] + 1] = {
+        key = key,
+        x1 = x1,
+        y1 = y1,
+        x2 = x2,
+        y2 = y2,
+    }
+end
+
+local function button(target, display, key, x1, y1, x2, y2, label, background)
+    paintutils.drawFilledBox(x1, y1, x2, y2, background)
+    target.setTextColor(colors.black)
+    target.setBackgroundColor(background)
+    local width = x2 - x1 + 1
+    local text = tostring(label):sub(1, width)
+    target.setCursorPos(x1 + math.max(0, math.floor((width - #text) / 2)), math.floor((y1 + y2) / 2))
+    target.write(text)
+    setHitbox(display, key, x1, y1, x2, y2)
+end
+
+local function baseScreen(target, title)
+    local width, height = target.getSize()
+    target.setBackgroundColor(colors.black)
+    target.setTextColor(colors.white)
+    target.clear()
+    paintutils.drawFilledBox(1, 1, width, 1, colors.blue)
+    target.setBackgroundColor(colors.blue)
+    target.setTextColor(colors.cyan)
+    target.setCursorPos(2, 1)
+    target.write(("HACKER NET // " .. title):sub(1, width - 2))
+    target.setBackgroundColor(colors.black)
+    for y = 3, height - 1, 4 do
+        target.setTextColor(colors.gray)
+        target.setCursorPos(1, y)
+        target.write(string.rep(".", width))
+    end
+    return width, height
+end
+
+local function drawHost(target, display)
+    local width, height = baseScreen(target, "HOST CONTROL")
+    if width < 30 or height < 13 then
+        target.setCursorPos(2, 3)
+        target.setTextColor(colors.red)
+        target.write("Screen is too small")
+        return
+    end
+
+    target.setBackgroundColor(colors.black)
+    target.setTextColor(state.paused and colors.orange or colors.lime)
+    target.setCursorPos(2, 3)
+    target.write(state.paused and "NETWORK PAUSED" or "NETWORK ONLINE")
+    target.setTextColor(colors.lightGray)
+    target.setCursorPos(2, 5)
+    target.write("Host ID: " .. os.getComputerID() .. "  Session: " .. sessionId:sub(-8))
+    target.setCursorPos(2, 6)
+    target.write("Players: " .. accountCount() .. "  Active: " .. activeClientCount())
+    target.setCursorPos(2, 7)
+    target.write("Saves: " .. (state.saveCounter or 0) .. "  Backup disks: " .. #storage.backupMounts())
+    target.setCursorPos(2, 8)
+    target.write("Generated: " .. common.formatNumber(state.totalGenerated))
+    target.setCursorPos(2, 10)
+    target.setTextColor(colors.cyan)
+    target.write(statusMessage:sub(1, width - 3))
+
+    local bottom = height - 2
+    local gap = 1
+    local available = width - 2 - (gap * 2)
+    local each = math.floor(available / 3)
+    button(target, display, "pause", 2, bottom, 1 + each, bottom + 1, state.paused and "RESUME" or "PAUSE", state.paused and colors.lime or colors.orange)
+    button(target, display, "save", 2 + each + gap, bottom, 1 + each * 2 + gap, bottom + 1, "SAVE", colors.lightBlue)
+    button(target, display, "update", 2 + each * 2 + gap * 2, bottom, width - 1, bottom + 1, "UPDATE", colors.cyan)
+end
+
+local function drawLeaderboard(target)
+    local width, height = baseScreen(target, "GLOBAL RANK")
+    local board = economy.leaderboard(state.accounts, math.max(1, height - 4))
+    target.setBackgroundColor(colors.black)
+    for index, row in ipairs(board) do
+        local y = 2 + index
+        if y < height then
+            target.setCursorPos(2, y)
+            target.setTextColor(index == 1 and colors.yellow or colors.cyan)
+            local left = index .. ". " .. row.name
+            target.write(left:sub(1, math.max(1, width - 14)))
+            local amount = common.formatNumber(row.lifetimeData)
+            target.setCursorPos(math.max(2, width - #amount - 1), y)
+            target.setTextColor(colors.white)
+            target.write(amount)
+        end
+    end
+end
+
+local function drawStatus(target)
+    local width, height = baseScreen(target, "NETWORK STATUS")
+    local lines = {
+        "STATE     " .. (state.paused and "PAUSED" or "ONLINE"),
+        "HOST ID   " .. os.getComputerID(),
+        "PLAYERS   " .. accountCount(),
+        "ACTIVE    " .. activeClientCount(),
+        "SAVES     " .. (state.saveCounter or 0),
+        "BACKUPS   " .. #storage.backupMounts(),
+        "VERSION   " .. version.version,
+    }
+    for index, line in ipairs(lines) do
+        if index + 2 < height then
+            target.setCursorPos(2, index + 2)
+            target.setBackgroundColor(colors.black)
+            target.setTextColor(index == 1 and (state.paused and colors.orange or colors.lime) or colors.lightGray)
+            target.write(line:sub(1, width - 2))
+        end
+    end
+end
+
+local function renderOn(target, name, role)
+    local previous = term.redirect(target)
+    local ok, err = pcall(function()
+        if role == "leaderboard" then
+            drawLeaderboard(target)
+        elseif role == "status" then
+            drawStatus(target)
+        else
+            drawHost(target, name)
+        end
+    end)
+    term.redirect(previous)
+    if not ok then
+        statusMessage = "Render error on " .. name .. ": " .. tostring(err)
+    end
+end
+
+local function renderAll()
+    hitboxes = {}
+    renderOn(nativeTerm, "__terminal", "host")
+    for name, role in pairs(config.monitors or {}) do
+        if role ~= "off" and peripheral.getType(name) == "monitor" then
+            local monitor = peripheral.wrap(name)
+            pcall(monitor.setTextScale, (config.monitorScale or {})[name] or 0.5)
+            renderOn(monitor, name, role)
+        end
+    end
+end
+
+local function performAction(action)
+    if action == "pause" then
+        local before = state.paused
+        state.paused = not state.paused
+        local saved, err = persist()
+        if not saved then
+            state.paused = before
+            statusMessage = "Could not change pause state: " .. tostring(err)
+        else
+            statusMessage = state.paused and "Network paused" or "Network resumed"
+            broadcastSnapshots(statusMessage)
+        end
+    elseif action == "save" then
+        local saved, err = persist()
+        statusMessage = saved
+            and ("Saved internally + " .. tostring(lastSaveStatus.mirrored) .. " backup disk(s)")
+            or ("SAVE FAILED: " .. tostring(err))
+        if not saved then
+            state.paused = true
+        end
+    elseif action == "update" then
+        statusMessage = "Downloading update..."
+        renderAll()
+        local saved, saveError = persist()
+        if not saved then
+            state.paused = true
+            statusMessage = "Update blocked; save failed: " .. tostring(saveError)
+            return
+        end
+        local updated, updateError = updater.install("host")
+        if updated then
+            statusMessage = "Updated. Rebooting..."
+            rebootAfterExit = true
+            running = false
+        else
+            statusMessage = "Update failed: " .. tostring(updateError)
+        end
+    end
+end
+
+local function handleTouch(display, x, y)
+    for _, box in ipairs(hitboxes[display] or {}) do
+        if x >= box.x1 and x <= box.x2 and y >= box.y1 and y <= box.y2 then
+            performAction(box.key)
+            return
+        end
+    end
+end
+
+local initialSaved, initialError = persist()
+if not initialSaved then
+    state.paused = true
+    statusMessage = "Initial save failed: " .. tostring(initialError)
+end
+
+local tickTimer = os.startTimer(tonumber(config.tickSeconds) or 1)
+local renderTimer = os.startTimer(0.5)
+renderAll()
+
+while running do
+    local event = { os.pullEventRaw() }
+    if event[1] == "rednet_message" then
+        handleMessage(event[2], event[3], event[4])
+    elseif event[1] == "timer" and event[2] == tickTimer then
+        productionTick()
+        tickTimer = os.startTimer(tonumber(config.tickSeconds) or 1)
+    elseif event[1] == "timer" and event[2] == renderTimer then
+        renderAll()
+        renderTimer = os.startTimer(0.5)
+    elseif event[1] == "monitor_touch" then
+        handleTouch(event[2], event[3], event[4])
+        renderAll()
+    elseif event[1] == "mouse_click" then
+        handleTouch("__terminal", event[3], event[4])
+        renderAll()
+    elseif event[1] == "key" then
+        if event[2] == keys.p then
+            performAction("pause")
+        elseif event[2] == keys.s then
+            performAction("save")
+        elseif event[2] == keys.u then
+            performAction("update")
+        elseif event[2] == keys.q then
+            running = false
+        end
+    elseif event[1] == "terminate" then
+        running = false
+    elseif event[1] == "peripheral" or event[1] == "peripheral_detach" or event[1] == "monitor_resize" then
+        renderAll()
+    end
+end
+
+local shutdownSaved, shutdownError = persist()
+pcall(rednet.unhost, common.PROTOCOL)
+nativeTerm.setBackgroundColor(colors.black)
+nativeTerm.setTextColor(shutdownSaved and colors.lime or colors.red)
+nativeTerm.clear()
+nativeTerm.setCursorPos(1, 1)
+print(shutdownSaved and "Hacker Net host stopped and saved." or ("Host stopped; final save failed: " .. tostring(shutdownError)))
+if rebootAfterExit then
+    sleep(0.5)
+    os.reboot()
+end

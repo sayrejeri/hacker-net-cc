@@ -1,0 +1,118 @@
+local common = dofile("/hacker_net/lib/common.lua")
+
+local storage = {}
+
+storage.STATE_PATH = "/hacker_net/data/state.db"
+storage.BACKUP_LABEL = "HACKER_NET_BACKUP"
+storage.DISK_FILE = "hacker_net_state.db"
+
+local function validState(value)
+    return type(value) == "table"
+        and tonumber(value.schema) == 1
+        and type(value.accounts) == "table"
+end
+
+local function readState(path)
+    local value, err = common.readTable(path)
+    if not value then
+        return nil, err
+    end
+    if not validState(value) then
+        return nil, "Invalid Hacker Net state"
+    end
+    return value
+end
+
+function storage.backupMounts()
+    local mounts = {}
+    for _, name in ipairs(common.findPeripheralNames("drive")) do
+        local drive = peripheral.wrap(name)
+        local ok, label = pcall(drive.getDiskLabel)
+        if ok and label == storage.BACKUP_LABEL then
+            local mountOk, mount = pcall(drive.getMountPath)
+            if mountOk and mount then
+                mounts[#mounts + 1] = {
+                    drive = name,
+                    mount = mount,
+                    path = fs.combine(mount, storage.DISK_FILE),
+                }
+            end
+        end
+    end
+    return mounts
+end
+
+function storage.labelBlankFloppies()
+    local labeled = {}
+    for _, name in ipairs(common.findPeripheralNames("drive")) do
+        local drive = peripheral.wrap(name)
+        local ok, diskId = pcall(drive.getDiskID)
+        local labelOk, label = pcall(drive.getDiskLabel)
+        if ok and diskId and labelOk and (label == nil or label == "") then
+            local setOk = pcall(drive.setDiskLabel, storage.BACKUP_LABEL)
+            if setOk then
+                labeled[#labeled + 1] = name
+            end
+        end
+    end
+    return labeled
+end
+
+function storage.load()
+    local primary, primaryError = readState(storage.STATE_PATH)
+    if primary then
+        return primary, "internal"
+    end
+
+    local fallback = storage.STATE_PATH .. ".bak"
+    local backup = readState(fallback)
+    if backup then
+        return backup, "internal backup"
+    end
+
+    local newest, source
+    for _, mount in ipairs(storage.backupMounts()) do
+        local candidate = readState(mount.path)
+        if candidate and (not newest or (candidate.saveCounter or 0) > (newest.saveCounter or 0)) then
+            newest = candidate
+            source = mount.drive
+        end
+    end
+    if newest then
+        return newest, "floppy " .. source
+    end
+
+    return nil, primaryError or "No state found"
+end
+
+function storage.save(state)
+    state.saveCounter = (state.saveCounter or 0) + 1
+    state.savedAt = common.now()
+
+    local ok, err = common.writeTableAtomic(storage.STATE_PATH, state)
+    if not ok then
+        state.saveCounter = state.saveCounter - 1
+        return false, {
+            primary = err,
+            mirrored = 0,
+            mirrorErrors = {},
+        }
+    end
+
+    local status = {
+        primary = "ok",
+        mirrored = 0,
+        mirrorErrors = {},
+    }
+    for _, mount in ipairs(storage.backupMounts()) do
+        local mirrorOk, mirrorError = common.writeTableAtomic(mount.path, state)
+        if mirrorOk then
+            status.mirrored = status.mirrored + 1
+        else
+            status.mirrorErrors[#status.mirrorErrors + 1] = mount.drive .. ": " .. tostring(mirrorError)
+        end
+    end
+    return true, status
+end
+
+return storage

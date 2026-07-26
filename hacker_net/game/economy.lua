@@ -1,0 +1,292 @@
+local economy = {}
+
+economy.MAX_VALUE = 9000000000000000
+
+economy.CORE_TIERS = {
+    {
+        id = "script",
+        name = "Script Core",
+        baseCost = 25,
+        growth = 1.17,
+        rate = 1,
+        unlock = 0,
+        color = "lime",
+    },
+    {
+        id = "copper",
+        name = "Copper Core",
+        baseCost = 350,
+        growth = 1.18,
+        rate = 8,
+        unlock = 250,
+        color = "orange",
+    },
+    {
+        id = "redstone",
+        name = "Redstone Core",
+        baseCost = 5000,
+        growth = 1.19,
+        rate = 65,
+        unlock = 4000,
+        color = "red",
+    },
+    {
+        id = "diamond",
+        name = "Diamond Core",
+        baseCost = 75000,
+        growth = 1.20,
+        rate = 600,
+        unlock = 50000,
+        color = "lightBlue",
+    },
+    {
+        id = "allthemodium",
+        name = "Allthemodium Core",
+        baseCost = 1500000,
+        growth = 1.21,
+        rate = 7500,
+        unlock = 1000000,
+        color = "yellow",
+    },
+    {
+        id = "vibranium",
+        name = "Vibranium Core",
+        baseCost = 35000000,
+        growth = 1.22,
+        rate = 100000,
+        unlock = 25000000,
+        color = "cyan",
+    },
+    {
+        id = "unobtainium",
+        name = "Unobtainium Core",
+        baseCost = 900000000,
+        growth = 1.23,
+        rate = 1500000,
+        unlock = 600000000,
+        color = "magenta",
+    },
+}
+
+economy.RANKS = {
+    { name = "LOCALHOST", unlock = 0 },
+    { name = "SCRIPT KIDDIE", unlock = 250 },
+    { name = "PACKET SNIFFER", unlock = 5000 },
+    { name = "ROOT ACCESS", unlock = 100000 },
+    { name = "MAINFRAME", unlock = 5000000 },
+    { name = "QUANTUM NODE", unlock = 250000000 },
+}
+
+local coreById = {}
+for _, core in ipairs(economy.CORE_TIERS) do
+    coreById[core.id] = core
+end
+
+local function safeNumber(value, fallback)
+    value = tonumber(value)
+    if not value or value ~= value or value < 0 then
+        return fallback or 0
+    end
+    return math.min(value, economy.MAX_VALUE)
+end
+
+function economy.newAccount(id, displayName, now)
+    return {
+        id = tostring(id),
+        displayName = tostring(displayName or ("Node " .. tostring(id))):sub(1, 20),
+        data = 0,
+        lifetimeData = 0,
+        totalClicks = 0,
+        clickLevel = 0,
+        overclockLevel = 0,
+        cores = {},
+        recentRequests = {},
+        recentRequestOrder = {},
+        createdAt = now or 0,
+        lastSeenAt = now or 0,
+    }
+end
+
+function economy.normalizeAccount(account)
+    account.id = tostring(account.id or "unknown")
+    account.displayName = tostring(account.displayName or ("Node " .. account.id)):sub(1, 20)
+    account.data = safeNumber(account.data)
+    account.lifetimeData = safeNumber(account.lifetimeData)
+    account.totalClicks = math.floor(safeNumber(account.totalClicks))
+    account.clickLevel = math.floor(safeNumber(account.clickLevel))
+    account.overclockLevel = math.floor(safeNumber(account.overclockLevel))
+    account.cores = type(account.cores) == "table" and account.cores or {}
+    account.recentRequests = type(account.recentRequests) == "table" and account.recentRequests or {}
+    account.recentRequestOrder = type(account.recentRequestOrder) == "table" and account.recentRequestOrder or {}
+    for id in pairs(account.cores) do
+        if not coreById[id] then
+            account.cores[id] = nil
+        else
+            account.cores[id] = math.floor(safeNumber(account.cores[id]))
+        end
+    end
+    return account
+end
+
+function economy.getCore(id)
+    return coreById[id]
+end
+
+function economy.clickValue(account)
+    return 1 + (account.clickLevel or 0)
+end
+
+function economy.clickUpgradeCost(account)
+    return math.floor(20 * (1.72 ^ (account.clickLevel or 0)))
+end
+
+function economy.overclockMultiplier(account)
+    return 1 + ((account.overclockLevel or 0) * 0.25)
+end
+
+function economy.overclockCost(account)
+    return math.floor(750 * (2.55 ^ (account.overclockLevel or 0)))
+end
+
+function economy.coreCost(account, coreId)
+    local core = coreById[coreId]
+    if not core then
+        return nil
+    end
+    local owned = account.cores[coreId] or 0
+    return math.floor(core.baseCost * (core.growth ^ owned))
+end
+
+function economy.coreRate(account)
+    local rate = 0
+    for _, core in ipairs(economy.CORE_TIERS) do
+        rate = rate + ((account.cores[core.id] or 0) * core.rate)
+    end
+    return rate * economy.overclockMultiplier(account)
+end
+
+function economy.rank(account)
+    local selected = economy.RANKS[1]
+    for _, rank in ipairs(economy.RANKS) do
+        if account.lifetimeData >= rank.unlock then
+            selected = rank
+        else
+            break
+        end
+    end
+    return selected.name
+end
+
+function economy.applyClick(account)
+    local amount = economy.clickValue(account)
+    account.data = math.min(economy.MAX_VALUE, account.data + amount)
+    account.lifetimeData = math.min(economy.MAX_VALUE, account.lifetimeData + amount)
+    account.totalClicks = account.totalClicks + 1
+    return amount
+end
+
+function economy.applyProduction(account, seconds)
+    seconds = math.max(0, tonumber(seconds) or 0)
+    local amount = economy.coreRate(account) * seconds
+    if amount <= 0 then
+        return 0
+    end
+    account.data = math.min(economy.MAX_VALUE, account.data + amount)
+    account.lifetimeData = math.min(economy.MAX_VALUE, account.lifetimeData + amount)
+    return amount
+end
+
+function economy.buyCore(account, coreId)
+    local core = coreById[coreId]
+    if not core then
+        return false, "Unknown core"
+    end
+    if account.lifetimeData < core.unlock then
+        return false, "Core is still locked"
+    end
+    local cost = economy.coreCost(account, coreId)
+    if account.data < cost then
+        return false, "Not enough data"
+    end
+    account.data = account.data - cost
+    account.cores[coreId] = (account.cores[coreId] or 0) + 1
+    return true, core.name .. " acquired"
+end
+
+function economy.buyUpgrade(account, upgradeId)
+    if upgradeId == "click" then
+        local cost = economy.clickUpgradeCost(account)
+        if account.data < cost then
+            return false, "Not enough data"
+        end
+        account.data = account.data - cost
+        account.clickLevel = account.clickLevel + 1
+        return true, "Click payload upgraded"
+    elseif upgradeId == "overclock" then
+        local cost = economy.overclockCost(account)
+        if account.data < cost then
+            return false, "Not enough data"
+        end
+        account.data = account.data - cost
+        account.overclockLevel = account.overclockLevel + 1
+        return true, "Core network overclocked"
+    end
+    return false, "Unknown upgrade"
+end
+
+function economy.snapshot(account)
+    local cores = {}
+    for _, core in ipairs(economy.CORE_TIERS) do
+        cores[#cores + 1] = {
+            id = core.id,
+            name = core.name,
+            owned = account.cores[core.id] or 0,
+            rate = core.rate,
+            cost = economy.coreCost(account, core.id),
+            unlock = core.unlock,
+            unlocked = account.lifetimeData >= core.unlock,
+            color = core.color,
+        }
+    end
+    return {
+        id = account.id,
+        displayName = account.displayName,
+        data = account.data,
+        lifetimeData = account.lifetimeData,
+        totalClicks = account.totalClicks,
+        clickLevel = account.clickLevel,
+        clickValue = economy.clickValue(account),
+        clickUpgradeCost = economy.clickUpgradeCost(account),
+        overclockLevel = account.overclockLevel,
+        overclockMultiplier = economy.overclockMultiplier(account),
+        overclockCost = economy.overclockCost(account),
+        coreRate = economy.coreRate(account),
+        rank = economy.rank(account),
+        cores = cores,
+    }
+end
+
+function economy.leaderboard(accounts, limit)
+    local board = {}
+    for _, account in pairs(accounts) do
+        board[#board + 1] = {
+            id = account.id,
+            name = account.displayName,
+            lifetimeData = account.lifetimeData,
+            rate = economy.coreRate(account),
+            rank = economy.rank(account),
+        }
+    end
+    table.sort(board, function(left, right)
+        if left.lifetimeData == right.lifetimeData then
+            return left.name:lower() < right.name:lower()
+        end
+        return left.lifetimeData > right.lifetimeData
+    end)
+    while #board > (limit or 10) do
+        table.remove(board)
+    end
+    return board
+end
+
+return economy
