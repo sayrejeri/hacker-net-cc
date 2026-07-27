@@ -3,12 +3,13 @@
 -- Install a host:
 -- wget run https://raw.githubusercontent.com/sayrejeri/hacker-net-cc/main/install.lua host
 --
--- Install a client:
--- wget run https://raw.githubusercontent.com/sayrejeri/hacker-net-cc/main/install.lua client
+-- Install a client (the safe default):
+-- wget run https://raw.githubusercontent.com/sayrejeri/hacker-net-cc/main/install.lua
 
 local arguments = { ... }
 local requestedRole = arguments[1]
 local updateMode = arguments[2] == "--update" or arguments[1] == "--update"
+local existingConfig
 
 if requestedRole == "--update" then
     requestedRole = nil
@@ -88,6 +89,22 @@ local function writeFile(path, contents)
     handle.write(contents)
     handle.close()
     return true
+end
+
+if fs.exists(ROOT .. "/config.db") then
+    local handle = fs.open(ROOT .. "/config.db", "r")
+    if handle then
+        existingConfig = textutils.unserialize(handle.readAll())
+        handle.close()
+    end
+end
+
+-- Updates always preserve the installed role. Fresh installs are clients unless
+-- the owner deliberately types the private "host" argument.
+if type(existingConfig) == "table" and (existingConfig.role == "host" or existingConfig.role == "client") then
+    requestedRole = existingConfig.role
+elseif requestedRole == nil then
+    requestedRole = "client"
 end
 
 term.setBackgroundColor(colors.black)

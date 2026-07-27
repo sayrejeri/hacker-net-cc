@@ -3,7 +3,7 @@ local storage = dofile("/hacker_net/lib/storage.lua")
 
 local arguments = { ... }
 local existing = common.loadConfig() or {}
-local role = arguments[1] or existing.role
+local role = arguments[1] or existing.role or "client"
 
 local function ask(prompt, default)
     term.setTextColor(colors.cyan)
@@ -72,7 +72,8 @@ print("========================================")
 term.setTextColor(colors.white)
 
 if role ~= "host" and role ~= "client" then
-    role = choose("What is this computer?", { "host", "client" }, 1)
+    printError("Role must be host or client.")
+    return false
 end
 
 local config = {
@@ -83,6 +84,8 @@ local config = {
 }
 
 if role == "host" then
+    config.hostSecret = existing.hostSecret or common.randomToken(32)
+    config.backupInterval = tonumber(ask("Backup floppy mirror interval in seconds", existing.backupInterval or 20)) or 20
     config.maxClicksPerSecond = tonumber(ask("Maximum clicks per second per client", existing.maxClicksPerSecond or 15)) or 15
     config.tickSeconds = 1
     config.requireBackupDisk = yesNo("Require a HACKER_NET_BACKUP floppy before starting", existing.requireBackupDisk or false)
@@ -93,9 +96,12 @@ if role == "host" then
         print("Labeled " .. #labeled .. " blank backup floppy/floppies.")
     end
     os.setComputerLabel("Hacker Net Host")
+    print("")
+    print("Host computer ID: #" .. os.getComputerID())
 else
     config.playerName = common.sanitizeName(ask("Your in-game/display name", existing.playerName or "Operator"), "Operator")
     config.hostId = tonumber(existing.hostId)
+    config.hostPinned = existing.hostPinned == true
     config.useTerminal = yesNo("Use this computer terminal as a game screen", existing.useTerminal ~= false)
     configureMonitors(config, { "main", "cores", "leaderboard", "stats", "status", "mirror", "off" })
     os.setComputerLabel("Hacker Net - " .. config.playerName)

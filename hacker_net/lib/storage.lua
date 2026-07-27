@@ -8,7 +8,7 @@ storage.DISK_FILE = "hacker_net_state.db"
 
 local function validState(value)
     return type(value) == "table"
-        and tonumber(value.schema) == 1
+        and (tonumber(value.schema) == 1 or tonumber(value.schema) == 2)
         and type(value.accounts) == "table"
 end
 
@@ -85,7 +85,7 @@ function storage.load()
     return nil, primaryError or "No state found"
 end
 
-function storage.save(state)
+local function writePrimary(state)
     state.saveCounter = (state.saveCounter or 0) + 1
     state.savedAt = common.now()
 
@@ -99,11 +99,21 @@ function storage.save(state)
         }
     end
 
-    local status = {
+    return true, {
         primary = "ok",
         mirrored = 0,
         mirrorErrors = {},
     }
+end
+
+function storage.mirror(state, status)
+    status = status or {
+        primary = "ok",
+        mirrored = 0,
+        mirrorErrors = {},
+    }
+    status.mirrored = 0
+    status.mirrorErrors = {}
     for _, mount in ipairs(storage.backupMounts()) do
         local mirrorOk, mirrorError = common.writeTableAtomic(mount.path, state)
         if mirrorOk then
@@ -111,6 +121,17 @@ function storage.save(state)
         else
             status.mirrorErrors[#status.mirrorErrors + 1] = mount.drive .. ": " .. tostring(mirrorError)
         end
+    end
+    return true, status
+end
+
+function storage.save(state, mirrorNow)
+    local ok, status = writePrimary(state)
+    if not ok then
+        return false, status
+    end
+    if mirrorNow then
+        return storage.mirror(state, status)
     end
     return true, status
 end

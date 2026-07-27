@@ -17,6 +17,7 @@ end
 
 local nativeTerm = term.current()
 local serverId = tonumber(config.hostId)
+local sessionToken
 local account
 local leaderboard = {}
 local server = {}
@@ -32,6 +33,8 @@ local pendingCount = 0
 local running = true
 local rebootAfterExit = false
 local configureAfterExit = false
+local buyAmount = 1
+local startupStage = "OPENING MODEMS"
 
 local PAGE_ORDER = { "main", "cores", "power", "rank", "net" }
 local PAGE_LABELS = {
@@ -53,13 +56,20 @@ end
 
 local function discoverHost()
     setNotice("Scanning Rednet for host...", colors.cyan)
+    startupStage = "DISCOVERING HOST"
     local found = rednet.lookup(common.PROTOCOL, config.hostname or common.DEFAULT_HOSTNAME)
     if type(found) == "number" then
+        if config.hostPinned and config.hostId and found ~= config.hostId then
+            serverId = config.hostId
+            setNotice("Different host rejected; pinned to #" .. tostring(config.hostId), colors.red)
+            return true
+        end
         serverId = found
         if config.hostId ~= found then
             config.hostId = found
-            common.saveConfig(config)
         end
+        config.hostPinned = true
+        common.saveConfig(config)
         return true
     end
     serverId = nil
@@ -81,7 +91,7 @@ local function send(kind, payload, allowOffline)
     end
 
     local requestId = common.nextRequestId()
-    local sent = rednet.send(serverId, common.packet(kind, payload, requestId), common.PROTOCOL)
+    local sent = rednet.send(serverId, common.packet(kind, payload, requestId, sessionToken), common.PROTOCOL)
     if not sent then
         connected = false
         setNotice("Could not send to host", colors.red)
@@ -129,7 +139,11 @@ local function handleMessage(senderId, message, protocol)
 
     serverId = senderId
     if config.hostId ~= senderId then
+        if config.hostPinned and config.hostId then
+            return
+        end
         config.hostId = senderId
+        config.hostPinned = true
         common.saveConfig(config)
     end
     connected = true
@@ -137,6 +151,8 @@ local function handleMessage(senderId, message, protocol)
     clearPending(message.requestId)
 
     if message.kind == "snapshot" then
+        sessionToken = message.payload.sessionToken or sessionToken
+        startupStage = "NETWORK READY"
         account = message.payload.account or account
         leaderboard = message.payload.leaderboard or leaderboard
         server = message.payload.server or server
@@ -150,6 +166,10 @@ local function handleMessage(senderId, message, protocol)
     elseif message.kind == "error" then
         server = message.payload.server or server
         setNotice(message.payload.message or "Host rejected the request", colors.red)
+        if tostring(message.payload.message or ""):find("Session expired", 1, true) then
+            sessionToken = nil
+            hello()
+        end
     end
 end
 
@@ -235,8 +255,9 @@ end
 
 local function drawNoAccount(target, display, title)
     local width, height = baseScreen(target, title)
-    local line = serverId and "WAITING FOR HOST SYNC" or "HOST OFFLINE"
+    local line = serverId and "INITIALIZING NETWORK..." or "HOST OFFLINE"
     writeAt(target, math.max(2, math.floor((width - #line) / 2)), math.floor(height / 2), line, serverId and colors.orange or colors.red)
+    writeAt(target, 2, math.floor(height / 2) + 1, "> " .. startupStage, colors.cyan, colors.black, width - 3)
     writeAt(target, 2, math.floor(height / 2) + 2, notice, noticeColor, colors.black, width - 3)
     drawNavigation(target, display, width, height)
 end
@@ -293,7 +314,8 @@ local function drawCores(target, display)
     local first = (corePage - 1) * perPage + 1
     local last = math.min(#cores, first + perPage - 1)
 
-    writeAt(target, 2, 2, "Passive output: " .. common.formatNumber(account.coreRate) .. "/s", colors.cyan, colors.black, width - 3)
+    writeAt(target, 2, 2, "Output: " .. common.formatNumber(account.coreRate) .. "/s", colors.cyan, colors.black, math.max(1, width - 14))
+    button(target, display, "buy_amount", math.max(2, width - 11), 2, width - 1, 2, "BUY " .. tostring(buyAmount):upper(), colors.purple, true)
     local y = 3
     for index = first, last do
         local core = cores[index]
@@ -401,6 +423,8 @@ local function drawStats(target, display)
     local width, height = baseScreen(target, "NODE STATS")
     local lines = {
         { "OPERATOR", account.displayName },
+        { "ACCOUNT", account.id or "PENDING" },
+        { "COMPUTER", "#" .. tostring(os.getComputerID()) },
         { "RANK", account.rank },
         { "CURRENT DATA", common.formatNumber(account.data) },
         { "LIFETIME DATA", common.formatNumber(account.lifetimeData) },
@@ -425,6 +449,8 @@ local function drawNetwork(target, display)
     local statusColor = not connected and colors.red or server.paused and colors.orange or colors.lime
     local lines = {
         { "STATUS", status, statusColor },
+        { "ACCOUNT", account and account.id or "PENDING", colors.white },
+        { "COMPUTER", "#" .. tostring(os.getComputerID()), colors.white },
         { "HOST", serverId and ("#" .. serverId) or "NOT FOUND", colors.white },
         { "SERVER", server.name or config.hostname, colors.white },
         { "PLAYERS", tostring(server.accounts or 0), colors.white },
@@ -526,8 +552,10 @@ local function performAction(key, payload)
         end
     elseif key == "buy_core" then
         if isPlayable() then
-            send("buy_core", { coreId = payload })
+            send("buy_core", { coreId = payload, amount = buyAmount })
         end
+    elseif key == "buy_amount" then
+        buyAmount = buyAmount == 1 and 10 or buyAmount == 10 and "max" or 1
     elseif key == "buy_upgrade" then
         if isPlayable() then
             send("buy_upgrade", { upgradeId = payload })
@@ -538,9 +566,8 @@ local function performAction(key, payload)
         corePage = corePage + 1
     elseif key == "reconnect" then
         connected = false
-        serverId = nil
-        config.hostId = nil
-        common.saveConfig(config)
+        sessionToken = nil
+        serverId = config.hostId
         hello()
     elseif key == "configure" then
         configureAfterExit = true

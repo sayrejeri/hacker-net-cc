@@ -90,9 +90,11 @@ local function safeNumber(value, fallback)
     return math.min(value, economy.MAX_VALUE)
 end
 
-function economy.newAccount(id, displayName, now)
+function economy.newAccount(id, displayName, now, computerId)
     return {
         id = tostring(id),
+        computerId = tonumber(computerId) or tonumber(id),
+        computerHistory = { tonumber(computerId) or tonumber(id) },
         displayName = tostring(displayName or ("Node " .. tostring(id))):sub(1, 20),
         data = 0,
         lifetimeData = 0,
@@ -109,6 +111,9 @@ end
 
 function economy.normalizeAccount(account)
     account.id = tostring(account.id or "unknown")
+    account.computerId = tonumber(account.computerId) or tonumber(account.id)
+    account.computerHistory = type(account.computerHistory) == "table"
+        and account.computerHistory or { account.computerId }
     account.displayName = tostring(account.displayName or ("Node " .. account.id)):sub(1, 20)
     account.data = safeNumber(account.data)
     account.lifetimeData = safeNumber(account.lifetimeData)
@@ -157,6 +162,44 @@ function economy.coreCost(account, coreId)
     return math.floor(core.baseCost * (core.growth ^ owned))
 end
 
+function economy.coreBulkCost(account, coreId, amount)
+    local core = coreById[coreId]
+    if not core then
+        return nil, 0
+    end
+    amount = math.max(0, math.floor(tonumber(amount) or 0))
+    local owned = account.cores[coreId] or 0
+    local total = 0
+    local affordable = 0
+    for index = 0, amount - 1 do
+        local cost = math.floor(core.baseCost * (core.growth ^ (owned + index)))
+        if total + cost > economy.MAX_VALUE then
+            break
+        end
+        total = total + cost
+        affordable = affordable + 1
+    end
+    return total, affordable
+end
+
+function economy.maxAffordableCore(account, coreId)
+    local core = coreById[coreId]
+    if not core then
+        return 0, 0
+    end
+    local total, amount = 0, 0
+    local owned = account.cores[coreId] or 0
+    while amount < 100000 do
+        local cost = math.floor(core.baseCost * (core.growth ^ (owned + amount)))
+        if cost < 1 or total + cost > account.data then
+            break
+        end
+        total = total + cost
+        amount = amount + 1
+    end
+    return amount, total
+end
+
 function economy.coreRate(account)
     local rate = 0
     for _, core in ipairs(economy.CORE_TIERS) do
@@ -196,7 +239,7 @@ function economy.applyProduction(account, seconds)
     return amount
 end
 
-function economy.buyCore(account, coreId)
+function economy.buyCore(account, coreId, requestedAmount)
     local core = coreById[coreId]
     if not core then
         return false, "Unknown core"
@@ -204,13 +247,23 @@ function economy.buyCore(account, coreId)
     if account.lifetimeData < core.unlock then
         return false, "Core is still locked"
     end
-    local cost = economy.coreCost(account, coreId)
+    local amount
+    if requestedAmount == "max" then
+        amount = economy.maxAffordableCore(account, coreId)
+    else
+        amount = math.max(1, math.min(1000, math.floor(tonumber(requestedAmount) or 1)))
+    end
+    local cost, purchasable = economy.coreBulkCost(account, coreId, amount)
+    amount = purchasable
+    if amount < 1 then
+        return false, "Not enough data"
+    end
     if account.data < cost then
         return false, "Not enough data"
     end
     account.data = account.data - cost
-    account.cores[coreId] = (account.cores[coreId] or 0) + 1
-    return true, core.name .. " acquired"
+    account.cores[coreId] = (account.cores[coreId] or 0) + amount
+    return true, core.name .. " x" .. amount .. " acquired"
 end
 
 function economy.buyUpgrade(account, upgradeId)
@@ -250,6 +303,7 @@ function economy.snapshot(account)
     end
     return {
         id = account.id,
+        computerId = account.computerId,
         displayName = account.displayName,
         data = account.data,
         lifetimeData = account.lifetimeData,

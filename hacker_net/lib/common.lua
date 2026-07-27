@@ -4,12 +4,28 @@ common.ROOT = "/hacker_net"
 common.CONFIG_PATH = common.ROOT .. "/config.db"
 common.VERSION_URL = "https://raw.githubusercontent.com/sayrejeri/hacker-net-cc/main/version.txt"
 common.INSTALLER_URL = "https://raw.githubusercontent.com/sayrejeri/hacker-net-cc/main/install.lua"
-common.PROTOCOL = "hacker_net:v1"
+common.PROTOCOL = "hacker_net:v2"
 common.APP = "HACKER_NET"
 common.DEFAULT_HOSTNAME = "hacker-net"
 common.MAX_VALUE = 9000000000000000
 
 local requestCounter = 0
+
+function common.randomToken(length)
+    length = tonumber(length) or 24
+    local seed = table.concat({
+        tostring(os.getComputerID()),
+        tostring(common.now()),
+        tostring(os.clock()),
+        tostring(math.random()),
+    }, ":")
+    local output = {}
+    for index = 1, length do
+        local byte = seed:byte(((index * 7) % #seed) + 1) or index
+        output[index] = ("%x"):format((byte + index * 13 + math.random(0, 15)) % 16)
+    end
+    return table.concat(output)
+end
 
 function common.now()
     if os.epoch then
@@ -108,13 +124,14 @@ function common.openAllModems()
     return names
 end
 
-function common.packet(kind, payload, requestId)
+function common.packet(kind, payload, requestId, sessionToken)
     return {
         app = common.APP,
-        protocolVersion = 1,
+        protocolVersion = 2,
         kind = kind,
         payload = payload or {},
         requestId = requestId,
+        sessionToken = sessionToken,
         sentAt = common.now(),
     }
 end
@@ -122,7 +139,7 @@ end
 function common.isPacket(message)
     return type(message) == "table"
         and message.app == common.APP
-        and message.protocolVersion == 1
+        and message.protocolVersion == 2
         and type(message.kind) == "string"
         and type(message.payload) == "table"
 end

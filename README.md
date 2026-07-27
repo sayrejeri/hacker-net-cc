@@ -4,10 +4,13 @@ Hacker Net is a server-wide clicker game for CC:Tweaked in All The Mods 10. One 
 
 The visual direction is inspired by neon terminal and light-cycle interfaces such as LDDestroier's TRON program, while Hacker Net's code, economy, screens, and host-authoritative clicker mechanics are original.
 
-## Current features
+## v0.2 features
 
 - Server-wide accounts connected through Rednet
-- Host discovery by network name
+- Safe default client install; host mode must be deliberately requested
+- Host discovery with permanent host computer-ID pinning
+- Host-issued session tokens for client requests
+- Permanent account IDs such as `HN-000042`
 - Click-to-generate Data
 - Click Payload and Core Overclock upgrades
 - Seven passive core tiers:
@@ -24,7 +27,9 @@ The visual direction is inspired by neon terminal and light-cycle interfaces suc
 - Per-monitor roles: main, mirror, cores, leaderboard, stats, status, host, or off
 - In-game Update buttons for host and clients
 - Rate limiting and server-side price validation
-- Atomic primary saves and request deduplication
+- Batched click saves, atomic primary saves, and request deduplication
+- Buy 1, Buy 10, and Buy Max core controls
+- Loading, connection, host-offline, and System Info screens
 - Optional mirrored floppy backups across multiple Disk Drives
 - No client-side or offline production
 
@@ -69,10 +74,10 @@ On the host computer:
 wget run https://raw.githubusercontent.com/sayrejeri/hacker-net-cc/main/install.lua host
 ```
 
-On every player computer:
+On every player computer (no argument needed):
 
 ```text
-wget run https://raw.githubusercontent.com/sayrejeri/hacker-net-cc/main/install.lua client
+wget run https://raw.githubusercontent.com/sayrejeri/hacker-net-cc/main/install.lua
 ```
 
 The installer opens a setup wizard and creates `/startup/hacker_net.lua`, so the selected role starts again after a reboot. Existing configuration and host data are preserved during updates.
@@ -92,7 +97,7 @@ Backup floppies use this exact label:
 HACKER_NET_BACKUP
 ```
 
-The host detects every connected Disk Drive and mirrors its latest state to every inserted floppy with that label. The Disk Drives themselves do not need custom names.
+The host detects every connected Disk Drive and mirrors the same latest state to every inserted floppy with that label. The drives do not need custom names, and floppy colors do not change their behavior. Three colored floppies therefore provide three redundant recovery copies. Normal gameplay saves are batched, while floppy mirrors run periodically and during important actions.
 
 The main data file remains on the host at:
 
@@ -142,7 +147,7 @@ At startup, the host tries these sources in order:
 2. Internal `.bak` state
 3. The newest valid `HACKER_NET_BACKUP` floppy
 
-If the host computer is replaced, install Hacker Net on the new computer, connect a labeled backup floppy, and start the host. Player account identity is currently tied to the CC:Tweaked client computer ID.
+If the host computer is replaced, install Hacker Net on the new computer, connect a labeled backup floppy, and start the host. Every player now has a permanent Hacker Net account ID plus an authorized CC:Tweaked computer ID. The host keeps the account data needed for the future v0.3 transfer tools.
 
 ## Security note
 
@@ -150,4 +155,4 @@ Hacker Net validates all prices, earnings, and mutations on the host and rate-li
 
 ## Project status
 
-This is the first playable v0.1 release. Planned additions can include owner account-transfer tools, achievements, reboot/prestige mechanics, server events, more monitor themes, and signed client sessions.
+v0.2 is the security and reliability foundation release. The full touchscreen admin editor and player-facing one-time transfer codes are reserved for v0.3.

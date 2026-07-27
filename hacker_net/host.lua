@@ -17,17 +17,52 @@ if #modemNames == 0 then
     return
 end
 
+local function showLoading(stage, percent)
+    local targets = { term.current() }
+    for name, role in pairs(config.monitors or {}) do
+        if role ~= "off" and peripheral.getType(name) == "monitor" then
+            local monitor = peripheral.wrap(name)
+            pcall(monitor.setTextScale, (config.monitorScale or {})[name] or 0.5)
+            targets[#targets + 1] = monitor
+        end
+    end
+    for _, target in ipairs(targets) do
+        local previous = term.redirect(target)
+        local width, height = target.getSize()
+        target.setBackgroundColor(colors.black)
+        target.setTextColor(colors.cyan)
+        target.clear()
+        target.setCursorPos(math.max(1, math.floor((width - 10) / 2)), math.max(1, math.floor(height / 2) - 2))
+        target.write("HACKER NET")
+        target.setTextColor(colors.lightGray)
+        target.setCursorPos(2, math.floor(height / 2))
+        target.write(("> " .. stage):sub(1, math.max(1, width - 2)))
+        local barWidth = math.max(8, width - 6)
+        local filled = math.floor(barWidth * percent / 100)
+        target.setCursorPos(3, math.min(height, math.floor(height / 2) + 2))
+        target.setTextColor(colors.lime)
+        target.write(string.rep("#", filled))
+        target.setTextColor(colors.gray)
+        target.write(string.rep("-", barWidth - filled))
+        term.redirect(previous)
+    end
+end
+
+showLoading("VERIFYING BACKUP DRIVES", 20)
+
 if config.requireBackupDisk and #storage.backupMounts() == 0 then
     printError("A backup floppy labeled " .. storage.BACKUP_LABEL .. " is required.")
     print("Insert one and restart, or change the host configuration.")
     return
 end
 
+showLoading("LOADING ACCOUNTS", 45)
 local state, loadedFrom = storage.load()
 if not state then
     state = {
-        schema = 1,
+        schema = 2,
         saveCounter = 0,
+        nextAccountId = 1,
         accounts = {},
         paused = false,
         totalGenerated = 0,
@@ -36,25 +71,37 @@ if not state then
     loadedFrom = "new state"
 end
 
-state.schema = 1
+state.schema = 2
+state.nextAccountId = tonumber(state.nextAccountId) or 1
 state.accounts = type(state.accounts) == "table" and state.accounts or {}
 state.paused = state.paused == true
 state.totalGenerated = tonumber(state.totalGenerated) or 0
 for id, account in pairs(state.accounts) do
-    account.id = tostring(id)
+    if not tostring(account.id or ""):match("^HN%-%d%d%d%d%d%d$") then
+        account.id = ("HN-%06d"):format(state.nextAccountId)
+        state.nextAccountId = state.nextAccountId + 1
+    else
+        local numericId = tonumber(tostring(account.id):match("(%d+)$")) or 0
+        state.nextAccountId = math.max(state.nextAccountId, numericId + 1)
+    end
+    account.computerId = tonumber(account.computerId) or tonumber(id)
     economy.normalizeAccount(account)
 end
 
 local hostname = config.hostname or common.DEFAULT_HOSTNAME
+showLoading("OPENING SECURE NETWORK", 75)
 pcall(rednet.unhost, common.PROTOCOL)
 local hosted, hostError = pcall(rednet.host, common.PROTOCOL, hostname)
 if not hosted then
     printError("Could not host '" .. hostname .. "': " .. tostring(hostError))
     return
 end
+showLoading("STARTING DATA CORES", 100)
 
 local nativeTerm = term.current()
 local activeClients = {}
+local sessionTokens = {}
+local pendingClicks = {}
 local rateLimits = {}
 local hitboxes = {}
 local startedAt = os.clock()
@@ -116,7 +163,7 @@ local function makeServerSnapshot()
 end
 
 local function sendPacket(recipient, kind, payload, requestId)
-    return rednet.send(recipient, common.packet(kind, payload, requestId), common.PROTOCOL)
+    return rednet.send(recipient, common.packet(kind, payload, requestId, sessionTokens[recipient]), common.PROTOCOL)
 end
 
 local function sendSnapshot(recipient, requestId, notice)
@@ -132,6 +179,7 @@ local function sendSnapshot(recipient, requestId, notice)
         leaderboard = economy.leaderboard(state.accounts, 10),
         server = makeServerSnapshot(),
         notice = notice,
+        sessionToken = sessionTokens[recipient],
     }, requestId)
 end
 
@@ -142,11 +190,11 @@ local function sendError(recipient, requestId, message)
     }, requestId)
 end
 
-local function persist()
+local function persist(mirrorNow)
     if config.requireBackupDisk and #storage.backupMounts() == 0 then
         return false, "Required backup disk is missing"
     end
-    local saved, result = storage.save(state)
+    local saved, result = storage.save(state, mirrorNow == true)
     if saved then
         lastSaveStatus = result
         return true
@@ -198,7 +246,7 @@ local function mutate(recipient, requestId, mutation)
     end
     rememberRequest(account, requestId)
 
-    local saved, saveError = persist()
+    local saved, saveError = persist(true)
     if not saved then
         state = before
         state.paused = true
@@ -230,12 +278,15 @@ local function register(senderId, requestedName)
     end
 
     local before = common.deepCopy(state)
+    local accountId = ("HN-%06d"):format(state.nextAccountId)
+    state.nextAccountId = state.nextAccountId + 1
     state.accounts[key] = economy.newAccount(
-        key,
+        accountId,
         uniqueDisplayName(requestedName, senderId),
-        common.now()
+        common.now(),
+        senderId
     )
-    local saved, saveError = persist()
+    local saved, saveError = persist(true)
     if not saved then
         state = before
         state.paused = true
@@ -262,13 +313,18 @@ local function handleMessage(senderId, message, protocol)
             sendError(senderId, message.requestId, "Could not create account: " .. tostring(err))
             return
         end
-        sendSnapshot(senderId, message.requestId)
+        sessionTokens[senderId] = common.randomToken(24)
+        sendSnapshot(senderId, message.requestId, "Secure session established")
         return
     end
 
     local account = state.accounts[tostring(senderId)]
     if not account then
         sendError(senderId, message.requestId, "Send hello before making requests")
+        return
+    end
+    if not sessionTokens[senderId] or message.sessionToken ~= sessionTokens[senderId] then
+        sendError(senderId, message.requestId, "Session expired; reconnecting")
         return
     end
     account.lastSeenAt = common.now()
@@ -278,13 +334,11 @@ local function handleMessage(senderId, message, protocol)
             sendError(senderId, message.requestId, "Click rate limit reached")
             return
         end
-        mutate(senderId, message.requestId, function(target)
-            local gained = economy.applyClick(target)
-            return true, "+" .. common.formatNumber(gained) .. " data"
-        end)
+        pendingClicks[senderId] = pendingClicks[senderId] or {}
+        pendingClicks[senderId][#pendingClicks[senderId] + 1] = message.requestId
     elseif message.kind == "buy_core" then
         mutate(senderId, message.requestId, function(target)
-            return economy.buyCore(target, message.payload.coreId)
+            return economy.buyCore(target, message.payload.coreId, message.payload.amount)
         end)
     elseif message.kind == "buy_upgrade" then
         mutate(senderId, message.requestId, function(target)
@@ -315,10 +369,25 @@ local function productionTick()
     local seconds = tonumber(config.tickSeconds) or 1
     local before = common.deepCopy(state)
     local generated = 0
+    local clickNotices = {}
+    for senderId, requestIds in pairs(pendingClicks) do
+        local account = state.accounts[tostring(senderId)]
+        if account then
+            local gained = 0
+            for _, requestId in ipairs(requestIds) do
+                if not hasSeenRequest(account, requestId) then
+                    gained = gained + economy.applyClick(account)
+                    rememberRequest(account, requestId)
+                end
+            end
+            clickNotices[senderId] = { requests = requestIds, gained = gained }
+        end
+    end
+    pendingClicks = {}
     for _, account in pairs(state.accounts) do
         generated = generated + economy.applyProduction(account, seconds)
     end
-    if generated <= 0 then
+    if generated <= 0 and next(clickNotices) == nil then
         return
     end
 
@@ -332,6 +401,11 @@ local function productionTick()
         return
     end
     statusMessage = "Core tick saved +" .. common.formatNumber(generated)
+    for senderId, entry in pairs(clickNotices) do
+        for _, requestId in ipairs(entry.requests) do
+            sendSnapshot(senderId, requestId, "+" .. common.formatNumber(entry.gained) .. " batched data")
+        end
+    end
     broadcastSnapshots()
 end
 
@@ -488,7 +562,7 @@ local function performAction(action)
     if action == "pause" then
         local before = state.paused
         state.paused = not state.paused
-        local saved, err = persist()
+        local saved, err = persist(true)
         if not saved then
             state.paused = before
             statusMessage = "Could not change pause state: " .. tostring(err)
@@ -497,7 +571,7 @@ local function performAction(action)
             broadcastSnapshots(statusMessage)
         end
     elseif action == "save" then
-        local saved, err = persist()
+        local saved, err = persist(true)
         statusMessage = saved
             and ("Saved internally + " .. tostring(lastSaveStatus.mirrored) .. " backup disk(s)")
             or ("SAVE FAILED: " .. tostring(err))
@@ -507,7 +581,7 @@ local function performAction(action)
     elseif action == "update" then
         statusMessage = "Downloading update..."
         renderAll()
-        local saved, saveError = persist()
+        local saved, saveError = persist(true)
         if not saved then
             state.paused = true
             statusMessage = "Update blocked; save failed: " .. tostring(saveError)
@@ -533,7 +607,7 @@ local function handleTouch(display, x, y)
     end
 end
 
-local initialSaved, initialError = persist()
+local initialSaved, initialError = persist(true)
 if not initialSaved then
     state.paused = true
     statusMessage = "Initial save failed: " .. tostring(initialError)
@@ -541,6 +615,7 @@ end
 
 local tickTimer = os.startTimer(tonumber(config.tickSeconds) or 1)
 local renderTimer = os.startTimer(0.5)
+local backupTimer = os.startTimer(tonumber(config.backupInterval) or 20)
 renderAll()
 
 while running do
@@ -553,6 +628,13 @@ while running do
     elseif event[1] == "timer" and event[2] == renderTimer then
         renderAll()
         renderTimer = os.startTimer(0.5)
+    elseif event[1] == "timer" and event[2] == backupTimer then
+        local mirrored, result = storage.mirror(state, lastSaveStatus)
+        if mirrored then
+            lastSaveStatus = result
+            statusMessage = "Mirrored " .. tostring(result.mirrored) .. " backup disk(s)"
+        end
+        backupTimer = os.startTimer(tonumber(config.backupInterval) or 20)
     elseif event[1] == "monitor_touch" then
         handleTouch(event[2], event[3], event[4])
         renderAll()
@@ -576,7 +658,7 @@ while running do
     end
 end
 
-local shutdownSaved, shutdownError = persist()
+local shutdownSaved, shutdownError = persist(true)
 pcall(rednet.unhost, common.PROTOCOL)
 nativeTerm.setBackgroundColor(colors.black)
 nativeTerm.setTextColor(shutdownSaved and colors.lime or colors.red)

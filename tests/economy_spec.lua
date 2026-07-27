@@ -45,4 +45,16 @@ local board = economy.leaderboard({
 }, 10)
 equal(board[1].name, "Tester", "leaderboard order")
 
+local bulk = economy.newAccount("HN-000009", "Bulk", 0, 9)
+bulk.data = 100000
+local bulkBought = economy.buyCore(bulk, "script", 10)
+equal(bulkBought, true, "buy ten cores")
+equal(bulk.cores.script, 10, "bulk core count")
+local beforeMax = bulk.cores.script
+local maxBought = economy.buyCore(bulk, "script", "max")
+equal(maxBought, true, "buy max cores")
+if bulk.cores.script <= beforeMax then
+    error("buy max did not purchase cores")
+end
+
 print("economy_spec.lua: all tests passed")
