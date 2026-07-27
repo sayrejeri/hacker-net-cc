@@ -51,7 +51,9 @@ function updater.install(role)
     handle.write(body)
     handle.close()
 
-    local ok = shell.run(path, role, "--update")
+    -- APIs loaded with dofile do not inherit the shell API. Use os.run for the
+    -- exact downloaded path so updates work from both the host and client UI.
+    local ok = os.run({}, path, role, "--update")
     if fs.exists(path) then
         fs.delete(path)
     end
