@@ -7,10 +7,14 @@
 -- wget run https://raw.githubusercontent.com/sayrejeri/hacker-net-cc/main/install.lua
 
 local arguments = { ... }
+local selfTestMode = arguments[1] == "--self-test"
 local requestedRole = arguments[1]
 local updateMode = arguments[2] == "--update" or arguments[1] == "--update"
 local existingConfig
 
+if selfTestMode then
+    requestedRole = nil
+end
 if requestedRole == "--update" then
     requestedRole = nil
 end
@@ -42,7 +46,10 @@ local function fail(message)
 end
 
 local function relativePath(repositoryPath)
-    return repositoryPath:gsub("^hacker_net/", "")
+    -- string.gsub returns both the updated string and a replacement count.
+    -- Store the string first so fs.combine only receives one path value.
+    local path = repositoryPath:gsub("^hacker_net/", "")
+    return path
 end
 
 local function destinationPath(repositoryPath)
@@ -55,6 +62,29 @@ end
 
 local function rollbackPath(repositoryPath)
     return fs.combine(ROLLBACK, relativePath(repositoryPath))
+end
+
+local function validateInstallerPaths()
+    local repositoryPath = "hacker_net/lib/common.lua"
+    local combined, combineError
+    local ok
+
+    ok, combined = pcall(destinationPath, repositoryPath)
+    if not ok then
+        combineError = combined
+    end
+
+    if relativePath(repositoryPath) ~= "lib/common.lua"
+        or not ok
+        or type(combined) ~= "string" then
+        error("Installer path self-test failed: " .. tostring(combineError or combined), 0)
+    end
+end
+
+validateInstallerPaths()
+
+if selfTestMode then
+    return
 end
 
 local function ensureParent(path)

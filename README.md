@@ -4,6 +4,11 @@ Hacker Net is a server-wide clicker game for CC:Tweaked in All The Mods 10. One 
 
 The visual direction is inspired by neon terminal and light-cycle interfaces such as LDDestroier's TRON program, while Hacker Net's code, economy, screens, and host-authoritative clicker mechanics are original.
 
+## v0.2.1 hotfix
+
+- Fixed fresh installs failing when Lua passed `string.gsub`'s replacement count into `fs.combine`
+- Added an installer path self-test that runs before any files are downloaded or replaced
+
 ## v0.2 features
 
 - Server-wide accounts connected through Rednet
