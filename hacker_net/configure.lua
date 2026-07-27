@@ -142,7 +142,7 @@ term.setTextColor(colors.cyan)
 term.clear()
 term.setCursorPos(1, 1)
 print("========================================")
-print("          HACKER NET CONFIG")
+print("          HTP NETWORK CONFIG")
 print("========================================")
 term.setTextColor(colors.white)
 
@@ -153,34 +153,43 @@ end
 
 local config = common.deepCopy(existing)
 config.role = role
-config.hostname = common.sanitizeName(
-    ask("Host network name", existing.hostname or common.DEFAULT_HOSTNAME),
-    common.DEFAULT_HOSTNAME
-):lower():gsub(" ", "-")
+config.hostname = common.normalizeHostname(existing.hostname)
 config.monitors = type(existing.monitors) == "table" and common.deepCopy(existing.monitors) or {}
 config.monitorScale = type(existing.monitorScale) == "table" and common.deepCopy(existing.monitorScale) or {}
 
 if role == "host" then
+    print("Network: " .. common.NETWORK_LABEL .. " (" .. config.hostname .. ")")
     config.hostSecret = existing.hostSecret or common.randomToken(32)
     config.backupInterval = tonumber(ask("Backup floppy mirror interval in seconds", existing.backupInterval or 20)) or 20
     config.maxClicksPerSecond = tonumber(ask("Maximum clicks per second per client", existing.maxClicksPerSecond or 15)) or 15
     config.tickSeconds = 1
     config.requireBackupDisk = yesNo("Require a HACKER_NET_BACKUP floppy before starting", existing.requireBackupDisk or false)
-    configureMonitors(config, "host", { "leaderboard", "status", "mirror", "off" }, "status")
+    configureMonitors(config, "host", { "leaderboard", "status", "host", "off" }, "status")
 
     if yesNo("Label every inserted blank floppy HACKER_NET_BACKUP now", true) then
         local labeled = storage.labelBlankFloppies()
         print("Labeled " .. #labeled .. " blank backup floppy/floppies.")
     end
-    os.setComputerLabel("Hacker Net Host")
+    os.setComputerLabel("HTP Network Host")
     print("")
     print("Host computer ID: #" .. os.getComputerID())
 else
     config.playerName = common.sanitizeName(ask("Your in-game/display name", existing.playerName or "Operator"), "Operator")
     config.hostId = tonumber(existing.hostId)
     config.hostPinned = existing.hostPinned == true
-    local mirrorDefault = existing.terminalMirrorConfigured == true and existing.useTerminal == true
-    config.useTerminal = yesNo("Mirror game UI here when a monitor is active", mirrorDefault)
+    local defaultTerminalMode = existing.terminalMode
+    if defaultTerminalMode ~= "companion"
+        and defaultTerminalMode ~= "full"
+        and defaultTerminalMode ~= "profile"
+        and defaultTerminalMode ~= "network" then
+        defaultTerminalMode = existing.useTerminal == true and "full" or "companion"
+    end
+    config.terminalMode = choose(
+        "Computer screen mode while a monitor is active:",
+        { "companion", "full", "profile", "network" },
+        choiceIndex({ "companion", "full", "profile", "network" }, defaultTerminalMode, 1)
+    )
+    config.useTerminal = config.terminalMode == "full"
     config.terminalMirrorConfigured = true
     configureMonitors(
         config,
@@ -188,7 +197,7 @@ else
         { "mirror", "cores", "leaderboard", "stats", "status", "off" },
         "status"
     )
-    os.setComputerLabel("Hacker Net - " .. config.playerName)
+    os.setComputerLabel("HTP - " .. config.playerName)
 end
 
 local ok, err = common.saveConfig(config)

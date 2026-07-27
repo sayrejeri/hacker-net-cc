@@ -56,7 +56,9 @@ local function terminal(width, height, scalable)
 end
 
 local native = terminal(51, 19, false)
-local monitor = terminal(80, 30, true)
+-- At auto scale this resolves to 51x19, matching the large monitor shape
+-- used for the in-world Core Market screenshots.
+local monitor = terminal(102, 38, true)
 local redirected = native
 
 term = {
@@ -120,6 +122,7 @@ keys = {
     r = 19,
     m = 50,
     u = 22,
+    t = 20,
     q = 16,
 }
 
@@ -127,7 +130,7 @@ local common = realDofile("hacker_net/lib/common.lua")
 local requestCounter = 0
 local config = {
     role = "client",
-    hostname = "hacker-net",
+    hostname = "htp",
     playerName = "Tester",
     hostId = 99,
     hostPinned = true,
@@ -166,7 +169,7 @@ dofile = function(path)
         }
     elseif path == "/hacker_net/version.lua" then
         return {
-            version = "0.3.0",
+            version = "0.4.0",
         }
     end
     return realDofile(path)
@@ -196,11 +199,152 @@ local snapshot = {
             overclockMultiplier = 1,
             overclockCost = 750,
             coreRate = 0,
-            cores = {},
+            cores = {
+                {
+                    id = "script",
+                    name = "Script Core",
+                    color = "lime",
+                    owned = 40,
+                    rate = 1,
+                    cost = 99800,
+                    cost10 = 1200000,
+                    cost10Amount = 10,
+                    maxAmount = 0,
+                    maxCost = 0,
+                    unlocked = true,
+                    unlock = 0,
+                },
+                {
+                    id = "copper",
+                    name = "Copper Core",
+                    color = "orange",
+                    owned = 35,
+                    rate = 5,
+                    cost = 141000,
+                    cost10 = 1800000,
+                    cost10Amount = 10,
+                    maxAmount = 0,
+                    maxCost = 0,
+                    unlocked = true,
+                    unlock = 0,
+                },
+                {
+                    id = "redstone",
+                    name = "Redstone Core",
+                    color = "red",
+                    owned = 6,
+                    rate = 65,
+                    cost = 224000,
+                    cost10 = 2900000,
+                    cost10Amount = 10,
+                    maxAmount = 0,
+                    maxCost = 0,
+                    unlocked = true,
+                    unlock = 0,
+                },
+                {
+                    id = "diamond",
+                    name = "Diamond Core",
+                    color = "lightBlue",
+                    owned = 0,
+                    rate = 600,
+                    cost = 2700000,
+                    cost10 = 34000000,
+                    cost10Amount = 10,
+                    maxAmount = 0,
+                    maxCost = 0,
+                    unlocked = true,
+                    unlock = 0,
+                },
+                {
+                    id = "allthemodium",
+                    name = "Allthemodium Core",
+                    color = "yellow",
+                    owned = 0,
+                    rate = 7500,
+                    cost = 1720000,
+                    cost10 = 22000000,
+                    cost10Amount = 10,
+                    maxAmount = 0,
+                    maxCost = 0,
+                    unlocked = true,
+                    unlock = 0,
+                },
+                {
+                    id = "vibranium",
+                    name = "Vibranium Core",
+                    color = "cyan",
+                    owned = 0,
+                    rate = 100000,
+                    cost = 91000000,
+                    cost10 = 1200000000,
+                    cost10Amount = 10,
+                    maxAmount = 0,
+                    maxCost = 0,
+                    unlocked = true,
+                    unlock = 0,
+                },
+                {
+                    id = "unobtainium",
+                    name = "Unobtainium Core",
+                    color = "magenta",
+                    owned = 0,
+                    rate = 1500000,
+                    cost = 1000000000000,
+                    cost10 = 13000000000000,
+                    cost10Amount = 10,
+                    maxAmount = 0,
+                    maxCost = 0,
+                    unlocked = false,
+                    unlock = 1000000000,
+                },
+            },
+            upgrades = {
+                {
+                    id = "click",
+                    category = "active",
+                    name = "Click Payload",
+                    level = 0,
+                    unlocked = true,
+                    maxed = false,
+                    cost = 350,
+                    effect = "+1 DATA / HACK",
+                    nextEffect = "+2 DATA / HACK",
+                    color = "cyan",
+                },
+                {
+                    id = "critical",
+                    category = "active",
+                    name = "Critical Exploit",
+                    level = 0,
+                    maxLevel = 10,
+                    unlocked = false,
+                    unlock = 250,
+                    maxed = false,
+                    cost = 500,
+                    effect = "DISABLED",
+                    nextEffect = "2% CHANCE FOR x4",
+                    color = "magenta",
+                },
+                {
+                    id = "chain",
+                    category = "active",
+                    name = "Exploit Chain",
+                    level = 0,
+                    maxLevel = 10,
+                    unlocked = false,
+                    unlock = 4000,
+                    maxed = false,
+                    cost = 4000,
+                    effect = "DISABLED",
+                    nextEffect = "EVERY 25 HACKS: +3x",
+                    color = "purple",
+                },
+            },
         },
         leaderboard = {},
         server = {
-            name = "hacker-net",
+            name = "htp",
             paused = false,
             accounts = 1,
             activeClients = 1,
@@ -225,7 +369,7 @@ local rejected = {
             short = 316,
         },
         server = {
-            name = "hacker-net",
+            name = "htp",
             paused = false,
         },
     },
@@ -234,8 +378,10 @@ local rejected = {
 local events = {
     { "rednet_message", 99, snapshot, common.PROTOCOL },
     { "key", keys.three },
-    { "monitor_touch", "left", 5, 7 },
+    { "monitor_touch", "left", 5, 8 },
     { "rednet_message", 99, rejected, common.PROTOCOL },
+    { "key", keys.two },
+    { "monitor_touch", "left", 45, 5 },
     { "terminate" },
 }
 local eventIndex = 0
@@ -273,6 +419,9 @@ rendered = table.concat(rendered, "\n")
 if not rendered:find("DATA 34", 1, true) then
     error("upgrade screen did not render the current balance")
 end
+if not rendered:find("HTP NETWORK", 1, true) then
+    error("client UI did not render the HTP network identity")
+end
 if not rendered:find("NOT ENOUGH DATA", 1, true) then
     error("purchase error banner was not rendered")
 end
@@ -281,14 +430,62 @@ if not rendered:find("SHORT 316", 1, true) then
 end
 
 local sawRedPurchase = false
+local sawUpgradeFrame = false
 for _, fill in ipairs(monitor.fills) do
-    if fill.color == colors.red and fill.x1 == 2 and fill.x2 == 39 then
+    if fill.color == colors.red and fill.x1 == 3 and fill.x2 == 24 and fill.y1 == 8 then
         sawRedPurchase = true
-        break
+    end
+    if fill.color == colors.gray
+        and fill.x1 == 2 and fill.x2 == 25
+        and fill.y1 == 5 and fill.y2 == 9 then
+        sawUpgradeFrame = true
     end
 end
 if not sawRedPurchase then
     error("unaffordable purchase control was not red")
+end
+if not sawUpgradeFrame then
+    error("upgrade purchase control was not contained by a visible card frame")
+end
+
+local sawDockedBanner = false
+local sawCenteredLastCard = false
+local sawBannerOverContent = false
+for _, fill in ipairs(monitor.fills) do
+    if fill.color == colors.red and fill.x1 == 1 and fill.x2 == 51 and fill.y1 == 15 and fill.y2 == 15 then
+        sawDockedBanner = true
+    end
+    if fill.color == colors.red and fill.x1 == 1 and fill.x2 == 51 and fill.y1 >= 4 and fill.y1 <= 14 then
+        sawBannerOverContent = true
+    end
+    if fill.color == colors.gray and fill.x1 == 14 and fill.x2 == 37 and fill.y1 == 10 and fill.y2 == 13 then
+        sawCenteredLastCard = true
+    end
+end
+if not sawDockedBanner then
+    error("purchase feedback was not docked above navigation")
+end
+if sawBannerOverContent then
+    error("purchase feedback still covers market content")
+end
+if not sawCenteredLastCard then
+    error("second Core Market page did not center its final framed card")
+end
+if not rendered:find("Allthemodium Core", 1, true)
+    or not rendered:find("Vibranium Core", 1, true)
+    or not rendered:find("Unobtainium Core", 1, true) then
+    error("second Core Market page did not render all remaining cores")
+end
+
+local companionRendered = {}
+for _, write in ipairs(native.writes) do
+    companionRendered[#companionRendered + 1] = write.text
+end
+companionRendered = table.concat(companionRendered, "\n")
+if not companionRendered:find("QUICK HACK", 1, true)
+    or not companionRendered:find("MONITORS", 1, true)
+    or not companionRendered:find("RECONNECT", 1, true) then
+    error("client companion dashboard controls were not rendered")
 end
 
 print("client_render_spec.lua: all tests passed")

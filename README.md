@@ -4,6 +4,29 @@ Hacker Net is a server-wide clicker game for CC:Tweaked in All The Mods 10. One 
 
 The visual direction is inspired by neon terminal and light-cycle interfaces such as LDDestroier's TRON program, while Hacker Net's code, economy, screens, and host-authoritative clicker mechanics are original.
 
+## v0.4.0 HTP control and progression
+
+- Made `htp` the automatic network name for fresh hosts and clients
+- Automatically migrates the old default `hacker-net` name to `htp` while preserving custom names
+- Rebuilt the host computer as a touchscreen control center with Overview, Players, Storage, Displays, and System pages
+- Added read-only account identity, balance, status, backup health, display assignment, runtime, and activity views
+- Added confirmations for pause/resume, update, and safe shutdown
+- Added live monitor role, scale, and primary-monitor controls on the host
+- Rebuilt the client computer as a clickable companion dashboard when the main game is on a monitor
+- Added companion, full-game, profile, and network terminal modes
+- Expanded progression from two to six host-authoritative upgrades:
+  - Click Payload
+  - Critical Exploit
+  - Exploit Chain
+  - Core Overclock
+  - Cooling Array
+  - Fabrication Optimizer
+- Added Active, Core, and Utility upgrade categories with current effects, next effects, levels, caps, unlocks, costs, and affordability states
+- Rebuilt the Core Market and Power screens with responsive framed cards, inset purchase controls, separated navigation tabs, and balanced sparse-page layouts
+- Docked purchase success and error details in a dedicated status panel so feedback never covers another core or upgrade
+- Added persistent critical-hit, exploit-chain, and upgrade data to existing accounts without changing existing balances or cores
+- Capped Critical Exploit at 20% for a 4x payload, Exploit Chain at a 16-hack interval, and Fabrication Optimizer at a 30% core discount
+
 ## v0.3.0 display overhaul
 
 - Redesigned the client, shop, upgrade, profile, leaderboard, network, and host screens
@@ -44,7 +67,7 @@ The visual direction is inspired by neon terminal and light-cycle interfaces suc
 - Host-issued session tokens for client requests
 - Permanent account IDs such as `HN-000042`
 - Click-to-generate Data
-- Click Payload and Core Overclock upgrades
+- Six Active, Core, and Utility upgrade paths
 - Seven passive core tiers:
   - Script
   - Copper
@@ -121,7 +144,7 @@ The installer opens a setup wizard and creates `/startup/hacker_net.lua`, so the
 3. Optionally connect one or more Disk Drives through the same wired peripheral network.
 4. Insert blank floppies when the wizard asks to label them.
 5. Install Hacker Net as `host`.
-6. Choose a unique network name. Clients use this name to discover the host.
+6. Hacker Net automatically opens the HTP network as `htp`.
 
 Backup floppies use this exact label:
 
@@ -137,14 +160,22 @@ The main data file remains on the host at:
 /hacker_net/data/state.db
 ```
 
-### Host controls
+### Host controls and pages
 
-- `P`: pause/resume the network
+The host computer provides five touchscreen pages:
+
+- Overview: health, uptime, players, balances, generation, saves, backups, and safe controls
+- Players: display name, permanent Hacker Net ID, computer ID, online state, and current balance
+- Storage: internal save status and each connected backup floppy's disk ID, save number, and health
+- Displays: live monitor role, scale, and main-monitor controls
+- System: host/session details, queued requests, last-save state, and recent activity
+
+- `P`: open pause/resume confirmation
 - `S`: force a save and floppy mirror
-- `U`: run the updater
-- `Q`: safely stop the host
+- `U`: open update confirmation
+- `Q`: open safe-shutdown confirmation
 
-The host screen also provides touch buttons for pause, save, and update.
+Connected leaderboard and status monitors are read-only. The monitor assigned `host` and the host computer provide the private interactive control center.
 
 ## Client setup
 
@@ -152,10 +183,10 @@ The host screen also provides touch buttons for pause, save, and update.
 2. Attach any Advanced Monitors.
 3. Install Hacker Net as `client`.
 4. Enter a display name.
-5. Enter the host's network name.
+5. Hacker Net automatically looks for the HTP network.
 6. Confirm the main monitor and assign any extra monitor roles. Automatic sizing is enabled by default.
 
-With one connected monitor, Hacker Net automatically uses it as `main`. With several monitors, an adjacent monitor named for a computer side such as `left` or `top` is preferred; otherwise the saved primary monitor or first wired monitor is used. Extra monitors can continuously show cores, the leaderboard, personal stats, network status, or a mirror of the interactive UI. Hacker Net fits text to each display automatically unless a manual scale is selected. While a monitor is active, the computer shows a compact connection/status screen unless terminal mirroring is deliberately enabled. If every monitor is disconnected or turned off, the computer automatically becomes the game screen. Rerun `/hacker_net/configure.lua client` or press `M` to change the layout later.
+With one connected monitor, Hacker Net automatically uses it as `main`. With several monitors, an adjacent monitor named for a computer side such as `left` or `top` is preferred; otherwise the saved primary monitor or first wired monitor is used. Extra monitors can continuously show cores, the leaderboard, personal stats, network status, or a mirror of the interactive UI. Hacker Net fits text to each display automatically unless a manual scale is selected. While a monitor is active, the computer defaults to the companion dashboard; use its Mode control or press `T` to switch views. If every monitor is disconnected or turned off, the computer automatically becomes the full game screen. Rerun `/hacker_net/configure.lua client` or press `M` to change the layout later.
 
 ### Client controls
 
@@ -164,6 +195,7 @@ With one connected monitor, Hacker Net automatically uses it as `main`. With sev
 - `1`–`5`: Hack, Cores, Power, Rank, Network
 - `R`: rediscover/reconnect to the host
 - `M`: configure monitors
+- `T`: cycle the computer between companion, full-game, profile, and network modes
 - `U`: update
 - `Q`: close the client
 
@@ -179,7 +211,7 @@ At startup, the host tries these sources in order:
 2. Internal `.bak` state
 3. The newest valid `HACKER_NET_BACKUP` floppy
 
-If the host computer is replaced, install Hacker Net on the new computer, connect a labeled backup floppy, and start the host. Every player now has a permanent Hacker Net account ID plus an authorized CC:Tweaked computer ID. The host keeps the account data needed for the future v0.3 transfer tools.
+If the host computer is replaced, install Hacker Net on the new computer, connect a labeled backup floppy, and start the host. Every player has a permanent Hacker Net account ID plus an authorized CC:Tweaked computer ID. The host keeps the account data needed for the planned account-transfer release.
 
 ## Security note
 
@@ -187,4 +219,4 @@ Hacker Net validates all prices, earnings, and mutations on the host and rate-li
 
 ## Project status
 
-v0.3 is the responsive UI and multi-monitor release. The full touchscreen admin editor and player-facing one-time transfer tools remain planned for a later gameplay release.
+v0.4 is the HTP UI and economy expansion. The full touchscreen admin editor, account transfers, stronger join approval, prestige, achievements, events, global goals, and specializations remain planned for later releases.

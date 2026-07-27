@@ -42,6 +42,43 @@ function storage.backupMounts()
     return mounts
 end
 
+function storage.backupStatus()
+    local statuses = {}
+    for _, mount in ipairs(storage.backupMounts()) do
+        local drive = peripheral.wrap(mount.drive)
+        local diskId
+        if drive and type(drive.getDiskID) == "function" then
+            local idOk, value = pcall(drive.getDiskID)
+            if idOk then
+                diskId = value
+            end
+        end
+
+        local entry = {
+            drive = mount.drive,
+            mount = mount.mount,
+            path = mount.path,
+            diskId = diskId,
+            valid = false,
+            saveCounter = 0,
+        }
+        if fs.exists(mount.path) then
+            local state, readError = readState(mount.path)
+            if state then
+                entry.valid = true
+                entry.saveCounter = tonumber(state.saveCounter) or 0
+                entry.savedAt = tonumber(state.savedAt)
+            else
+                entry.error = tostring(readError)
+            end
+        else
+            entry.error = "Waiting for first mirror"
+        end
+        statuses[#statuses + 1] = entry
+    end
+    return statuses
+end
+
 function storage.labelBlankFloppies()
     local labeled = {}
     for _, name in ipairs(common.findPeripheralNames("drive")) do

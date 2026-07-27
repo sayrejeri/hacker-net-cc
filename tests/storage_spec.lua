@@ -1,0 +1,68 @@
+local realDofile = dofile
+
+local common = {
+    findPeripheralNames = function(peripheralType)
+        if peripheralType == "drive" then
+            return { "drive_1" }
+        end
+        return {}
+    end,
+    readTable = function(path)
+        if path == "disk/hacker_net_state.db" then
+            return {
+                schema = 2,
+                accounts = {},
+                saveCounter = 7,
+                savedAt = 123,
+            }
+        end
+        return nil, "missing"
+    end,
+}
+
+fs = {
+    combine = function(left, right)
+        return left .. "/" .. right
+    end,
+    exists = function(path)
+        return path == "disk/hacker_net_state.db"
+    end,
+}
+
+peripheral = {
+    wrap = function(name)
+        if name ~= "drive_1" then
+            return nil
+        end
+        return {
+            getDiskLabel = function()
+                return "HACKER_NET_BACKUP"
+            end,
+            getMountPath = function()
+                return "disk"
+            end,
+            getDiskID = function()
+                return 42
+            end,
+        }
+    end,
+}
+
+dofile = function(path)
+    if path == "/hacker_net/lib/common.lua" then
+        return common
+    end
+    return realDofile(path)
+end
+
+local storage = realDofile("hacker_net/lib/storage.lua")
+local statuses = storage.backupStatus()
+
+assert(#statuses == 1, "backup status did not include the connected disk")
+assert(statuses[1].drive == "drive_1", "backup status drive name")
+assert(statuses[1].diskId == 42, "backup status disk ID")
+assert(statuses[1].valid == true, "backup status validity")
+assert(statuses[1].saveCounter == 7, "backup status save number")
+assert(statuses[1].savedAt == 123, "backup status saved time")
+
+print("storage_spec.lua: all tests passed")

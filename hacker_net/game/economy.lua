@@ -77,9 +77,95 @@ economy.RANKS = {
     { name = "QUANTUM NODE", unlock = 250000000 },
 }
 
+economy.UPGRADE_CATEGORIES = {
+    { id = "active", name = "ACTIVE" },
+    { id = "core", name = "CORE" },
+    { id = "utility", name = "UTILITY" },
+}
+
+economy.UPGRADES = {
+    {
+        id = "click",
+        category = "active",
+        name = "Click Payload",
+        field = "clickLevel",
+        baseCost = 20,
+        growth = 1.72,
+        unlock = 0,
+        color = "cyan",
+        purchaseMessage = "Click payload upgraded",
+    },
+    {
+        id = "critical",
+        category = "active",
+        name = "Critical Exploit",
+        field = "criticalLevel",
+        baseCost = 500,
+        growth = 2.20,
+        unlock = 250,
+        maxLevel = 10,
+        color = "magenta",
+        purchaseMessage = "Critical exploit tuned",
+    },
+    {
+        id = "chain",
+        category = "active",
+        name = "Exploit Chain",
+        field = "chainLevel",
+        baseCost = 4000,
+        growth = 2.25,
+        unlock = 4000,
+        maxLevel = 10,
+        color = "purple",
+        purchaseMessage = "Exploit chain extended",
+    },
+    {
+        id = "overclock",
+        category = "core",
+        name = "Core Overclock",
+        field = "overclockLevel",
+        baseCost = 750,
+        growth = 2.55,
+        unlock = 0,
+        color = "orange",
+        purchaseMessage = "Core network overclocked",
+    },
+    {
+        id = "cooling",
+        category = "core",
+        name = "Cooling Array",
+        field = "coolingLevel",
+        baseCost = 50000,
+        growth = 2.40,
+        unlock = 50000,
+        maxLevel = 10,
+        color = "lightBlue",
+        purchaseMessage = "Cooling array expanded",
+    },
+    {
+        id = "fabrication",
+        category = "utility",
+        name = "Fabrication Optimizer",
+        field = "fabricationLevel",
+        baseCost = 100000,
+        growth = 2.35,
+        unlock = 100000,
+        maxLevel = 15,
+        color = "yellow",
+        purchaseMessage = "Core fabrication optimized",
+    },
+}
+
+economy.CRITICAL_MULTIPLIER = 4
+
 local coreById = {}
 for _, core in ipairs(economy.CORE_TIERS) do
     coreById[core.id] = core
+end
+
+local upgradeById = {}
+for _, upgrade in ipairs(economy.UPGRADES) do
+    upgradeById[upgrade.id] = upgrade
 end
 
 local function safeNumber(value, fallback)
@@ -88,6 +174,14 @@ local function safeNumber(value, fallback)
         return fallback or 0
     end
     return math.min(value, economy.MAX_VALUE)
+end
+
+local function boundedCost(value)
+    value = tonumber(value)
+    if not value or value ~= value or value >= economy.MAX_VALUE then
+        return economy.MAX_VALUE
+    end
+    return math.max(1, math.floor(value))
 end
 
 function economy.newAccount(id, displayName, now, computerId)
@@ -100,7 +194,14 @@ function economy.newAccount(id, displayName, now, computerId)
         lifetimeData = 0,
         totalClicks = 0,
         clickLevel = 0,
+        criticalLevel = 0,
+        criticalHits = 0,
+        chainLevel = 0,
+        chainProgress = 0,
+        chainBursts = 0,
         overclockLevel = 0,
+        coolingLevel = 0,
+        fabricationLevel = 0,
         cores = {},
         recentRequests = {},
         recentRequestOrder = {},
@@ -119,7 +220,14 @@ function economy.normalizeAccount(account)
     account.lifetimeData = safeNumber(account.lifetimeData)
     account.totalClicks = math.floor(safeNumber(account.totalClicks))
     account.clickLevel = math.floor(safeNumber(account.clickLevel))
+    account.criticalLevel = math.min(10, math.floor(safeNumber(account.criticalLevel)))
+    account.criticalHits = math.floor(safeNumber(account.criticalHits))
+    account.chainLevel = math.min(10, math.floor(safeNumber(account.chainLevel)))
+    account.chainProgress = math.floor(safeNumber(account.chainProgress))
+    account.chainBursts = math.floor(safeNumber(account.chainBursts))
     account.overclockLevel = math.floor(safeNumber(account.overclockLevel))
+    account.coolingLevel = math.min(10, math.floor(safeNumber(account.coolingLevel)))
+    account.fabricationLevel = math.min(15, math.floor(safeNumber(account.fabricationLevel)))
     account.cores = type(account.cores) == "table" and account.cores or {}
     account.recentRequests = type(account.recentRequests) == "table" and account.recentRequests or {}
     account.recentRequestOrder = type(account.recentRequestOrder) == "table" and account.recentRequestOrder or {}
@@ -137,20 +245,78 @@ function economy.getCore(id)
     return coreById[id]
 end
 
+function economy.getUpgrade(id)
+    return upgradeById[id]
+end
+
 function economy.clickValue(account)
     return 1 + (account.clickLevel or 0)
 end
 
+function economy.upgradeLevel(account, upgradeId)
+    local upgrade = upgradeById[upgradeId]
+    if not upgrade then
+        return nil
+    end
+    return math.floor(safeNumber(account[upgrade.field]))
+end
+
+function economy.upgradeCost(account, upgradeId)
+    local upgrade = upgradeById[upgradeId]
+    if not upgrade then
+        return nil
+    end
+    local level = economy.upgradeLevel(account, upgradeId)
+    if upgrade.maxLevel and level >= upgrade.maxLevel then
+        return nil
+    end
+    return boundedCost(upgrade.baseCost * (upgrade.growth ^ level))
+end
+
 function economy.clickUpgradeCost(account)
-    return math.floor(20 * (1.72 ^ (account.clickLevel or 0)))
+    return economy.upgradeCost(account, "click")
+end
+
+function economy.criticalChance(account)
+    return math.min(0.20, (account.criticalLevel or 0) * 0.02)
+end
+
+function economy.chainInterval(account, levelOverride)
+    local level = tonumber(levelOverride) or account.chainLevel or 0
+    if level < 1 then
+        return nil
+    end
+    return math.max(16, 26 - level)
+end
+
+function economy.chainBonusMultiplier(account, levelOverride)
+    local level = tonumber(levelOverride) or account.chainLevel or 0
+    if level < 1 then
+        return 0
+    end
+    return 2 + level
+end
+
+function economy.coolingBonusPerLevel(account)
+    return (account.coolingLevel or 0) * 0.025
 end
 
 function economy.overclockMultiplier(account)
-    return 1 + ((account.overclockLevel or 0) * 0.25)
+    local overclockStep = 0.25 + economy.coolingBonusPerLevel(account)
+    return 1 + ((account.overclockLevel or 0) * overclockStep)
 end
 
 function economy.overclockCost(account)
-    return math.floor(750 * (2.55 ^ (account.overclockLevel or 0)))
+    return economy.upgradeCost(account, "overclock")
+end
+
+function economy.fabricationDiscount(account)
+    return math.min(0.30, (account.fabricationLevel or 0) * 0.02)
+end
+
+local function discountedCoreCost(account, rawCost)
+    local discounted = math.floor(rawCost * (1 - economy.fabricationDiscount(account)))
+    return math.max(1, discounted)
 end
 
 function economy.coreCost(account, coreId)
@@ -159,7 +325,8 @@ function economy.coreCost(account, coreId)
         return nil
     end
     local owned = account.cores[coreId] or 0
-    return math.floor(core.baseCost * (core.growth ^ owned))
+    local rawCost = boundedCost(core.baseCost * (core.growth ^ owned))
+    return discountedCoreCost(account, rawCost)
 end
 
 function economy.coreBulkCost(account, coreId, amount)
@@ -172,7 +339,8 @@ function economy.coreBulkCost(account, coreId, amount)
     local total = 0
     local affordable = 0
     for index = 0, amount - 1 do
-        local cost = math.floor(core.baseCost * (core.growth ^ (owned + index)))
+        local rawCost = boundedCost(core.baseCost * (core.growth ^ (owned + index)))
+        local cost = discountedCoreCost(account, rawCost)
         if total + cost > economy.MAX_VALUE then
             break
         end
@@ -190,7 +358,8 @@ function economy.maxAffordableCore(account, coreId)
     local total, amount = 0, 0
     local owned = account.cores[coreId] or 0
     while amount < 100000 do
-        local cost = math.floor(core.baseCost * (core.growth ^ (owned + amount)))
+        local rawCost = boundedCost(core.baseCost * (core.growth ^ (owned + amount)))
+        local cost = discountedCoreCost(account, rawCost)
         if cost < 1 or total + cost > account.data then
             break
         end
@@ -220,12 +389,48 @@ function economy.rank(account)
     return selected.name
 end
 
-function economy.applyClick(account)
-    local amount = economy.clickValue(account)
+function economy.applyClick(account, randomRoll)
+    local clickValue = economy.clickValue(account)
+    local amount = clickValue
+    local critical = false
+    local chain = false
+    local chainBonus = 0
+
+    local criticalChance = economy.criticalChance(account)
+    if criticalChance > 0 then
+        local roll = tonumber(randomRoll)
+        if roll == nil then
+            roll = math.random()
+        end
+        if roll < criticalChance then
+            critical = true
+            amount = clickValue * economy.CRITICAL_MULTIPLIER
+            account.criticalHits = (account.criticalHits or 0) + 1
+        end
+    end
+
+    if (account.chainLevel or 0) > 0 then
+        local interval = economy.chainInterval(account)
+        account.chainProgress = (account.chainProgress or 0) + 1
+        if account.chainProgress >= interval then
+            account.chainProgress = 0
+            chain = true
+            chainBonus = clickValue * economy.chainBonusMultiplier(account)
+            amount = amount + chainBonus
+            account.chainBursts = (account.chainBursts or 0) + 1
+        end
+    else
+        account.chainProgress = 0
+    end
+
     account.data = math.min(economy.MAX_VALUE, account.data + amount)
     account.lifetimeData = math.min(economy.MAX_VALUE, account.lifetimeData + amount)
     account.totalClicks = account.totalClicks + 1
-    return amount
+    return amount, {
+        critical = critical,
+        chain = chain,
+        chainBonus = chainBonus,
+    }
 end
 
 function economy.applyProduction(account, seconds)
@@ -288,32 +493,109 @@ function economy.buyCore(account, coreId, requestedAmount)
 end
 
 function economy.buyUpgrade(account, upgradeId)
-    if upgradeId == "click" then
-        local cost = economy.clickUpgradeCost(account)
-        if account.data < cost then
-            return false, "Not enough data", notEnoughData(account, cost)
-        end
-        account.data = account.data - cost
-        account.clickLevel = account.clickLevel + 1
-        return true, "Click payload upgraded", {
-            code = "purchase_complete",
-            cost = cost,
-            balance = account.data,
-        }
-    elseif upgradeId == "overclock" then
-        local cost = economy.overclockCost(account)
-        if account.data < cost then
-            return false, "Not enough data", notEnoughData(account, cost)
-        end
-        account.data = account.data - cost
-        account.overclockLevel = account.overclockLevel + 1
-        return true, "Core network overclocked", {
-            code = "purchase_complete",
-            cost = cost,
-            balance = account.data,
+    local upgrade = upgradeById[upgradeId]
+    if not upgrade then
+        return false, "Unknown upgrade", { code = "unknown_upgrade" }
+    end
+    local level = economy.upgradeLevel(account, upgradeId)
+    if account.lifetimeData < upgrade.unlock then
+        return false, "Upgrade is still locked", {
+            code = "upgrade_locked",
+            needLifetime = upgrade.unlock,
+            lifetime = account.lifetimeData,
+            short = math.max(0, upgrade.unlock - account.lifetimeData),
         }
     end
-    return false, "Unknown upgrade", { code = "unknown_upgrade" }
+    if upgrade.maxLevel and level >= upgrade.maxLevel then
+        return false, "Upgrade is already maxed", {
+            code = "upgrade_maxed",
+            maxLevel = upgrade.maxLevel,
+        }
+    end
+    local cost = economy.upgradeCost(account, upgradeId)
+    if not cost then
+        return false, "Upgrade is already maxed", {
+            code = "upgrade_maxed",
+            maxLevel = upgrade.maxLevel,
+        }
+    end
+    if account.data < cost then
+        return false, "Not enough data", notEnoughData(account, cost)
+    end
+    account.data = account.data - cost
+    account[upgrade.field] = level + 1
+    return true, upgrade.purchaseMessage, {
+        code = "purchase_complete",
+        cost = cost,
+        level = level + 1,
+        balance = account.data,
+    }
+end
+
+local function percentText(value)
+    local amount = (tonumber(value) or 0) * 100
+    if math.abs(amount - math.floor(amount)) < 0.0001 then
+        return tostring(math.floor(amount)) .. "%"
+    end
+    return string.format("%.1f%%", amount)
+end
+
+function economy.upgradeEffect(account, upgradeId, levelOverride)
+    local upgrade = upgradeById[upgradeId]
+    if not upgrade then
+        return "UNKNOWN"
+    end
+    local level = tonumber(levelOverride)
+    if level == nil then
+        level = economy.upgradeLevel(account, upgradeId)
+    end
+
+    if upgradeId == "click" then
+        return "+" .. tostring(1 + level) .. " DATA / HACK"
+    elseif upgradeId == "critical" then
+        if level < 1 then
+            return "DISABLED"
+        end
+        return percentText(math.min(0.20, level * 0.02))
+            .. " CHANCE FOR x" .. tostring(economy.CRITICAL_MULTIPLIER)
+    elseif upgradeId == "chain" then
+        if level < 1 then
+            return "DISABLED"
+        end
+        return "EVERY " .. tostring(economy.chainInterval(account, level))
+            .. " HACKS: +" .. tostring(economy.chainBonusMultiplier(account, level)) .. "x"
+    elseif upgradeId == "overclock" then
+        local step = 0.25 + economy.coolingBonusPerLevel(account)
+        return "PASSIVE OUTPUT x" .. string.format("%.2f", 1 + (level * step))
+    elseif upgradeId == "cooling" then
+        return "OVERCLOCK +" .. percentText(0.25 + (level * 0.025)) .. " / LV"
+    elseif upgradeId == "fabrication" then
+        return percentText(math.min(0.30, level * 0.02)) .. " CORE DISCOUNT"
+    end
+    return "UNKNOWN"
+end
+
+function economy.upgradeSnapshot(account)
+    local upgrades = {}
+    for _, upgrade in ipairs(economy.UPGRADES) do
+        local level = economy.upgradeLevel(account, upgrade.id)
+        local maxed = upgrade.maxLevel ~= nil and level >= upgrade.maxLevel
+        upgrades[#upgrades + 1] = {
+            id = upgrade.id,
+            category = upgrade.category,
+            name = upgrade.name,
+            level = level,
+            maxLevel = upgrade.maxLevel,
+            maxed = maxed,
+            unlock = upgrade.unlock,
+            unlocked = account.lifetimeData >= upgrade.unlock,
+            cost = maxed and nil or economy.upgradeCost(account, upgrade.id),
+            effect = economy.upgradeEffect(account, upgrade.id, level),
+            nextEffect = maxed and nil or economy.upgradeEffect(account, upgrade.id, level + 1),
+            color = upgrade.color,
+        }
+    end
+    return upgrades
 end
 
 function economy.snapshot(account)
@@ -346,12 +628,23 @@ function economy.snapshot(account)
         clickLevel = account.clickLevel,
         clickValue = economy.clickValue(account),
         clickUpgradeCost = economy.clickUpgradeCost(account),
+        criticalLevel = account.criticalLevel,
+        criticalChance = economy.criticalChance(account),
+        criticalHits = account.criticalHits,
+        chainLevel = account.chainLevel,
+        chainProgress = account.chainProgress,
+        chainInterval = economy.chainInterval(account),
+        chainBursts = account.chainBursts,
         overclockLevel = account.overclockLevel,
         overclockMultiplier = economy.overclockMultiplier(account),
         overclockCost = economy.overclockCost(account),
+        coolingLevel = account.coolingLevel,
+        fabricationLevel = account.fabricationLevel,
+        fabricationDiscount = economy.fabricationDiscount(account),
         coreRate = economy.coreRate(account),
         rank = economy.rank(account),
         cores = cores,
+        upgrades = economy.upgradeSnapshot(account),
     }
 end
 

@@ -38,6 +38,8 @@ local running = true
 local rebootAfterExit = false
 local configureAfterExit = false
 local buyAmount = 1
+local upgradeCategory = "active"
+local upgradePage = 1
 local startupStage = "OPENING MODEMS"
 
 local PAGE_ORDER = { "main", "cores", "power", "rank", "net" }
@@ -48,6 +50,26 @@ local PAGE_LABELS = {
     rank = "RANK",
     net = "NET",
 }
+
+local UPGRADE_CATEGORIES = {
+    { id = "active", name = "ACTIVE" },
+    { id = "core", name = "CORE" },
+    { id = "utility", name = "UTILITY" },
+}
+
+local TERMINAL_MODES = { "companion", "full", "profile", "network" }
+local validTerminalMode = false
+for _, mode in ipairs(TERMINAL_MODES) do
+    if config.terminalMode == mode then
+        validTerminalMode = true
+        break
+    end
+end
+if not validTerminalMode then
+    config.terminalMode = config.useTerminal == true and "full" or "companion"
+    config.useTerminal = config.terminalMode == "full"
+    common.saveConfig(config)
+end
 
 local function isPlayable()
     return connected and account ~= nil and not server.paused
@@ -236,6 +258,15 @@ local function handleMessage(senderId, message, protocol)
                 colors.gray,
                 4
             )
+        elseif details.code == "upgrade_locked" then
+            showBanner(
+                "UPGRADE LOCKED",
+                "EARN " .. common.formatNumber(details.short) .. " MORE LIFETIME DATA",
+                colors.gray,
+                4
+            )
+        elseif details.code == "upgrade_maxed" then
+            showBanner("MAX LEVEL", "THIS UPGRADE IS ALREADY COMPLETE", colors.gray, 3.5)
         elseif request and (request.kind == "buy_core" or request.kind == "buy_upgrade") then
             showBanner("PURCHASE REJECTED", errorMessage, colors.red, 4)
         else
@@ -301,6 +332,24 @@ local function centeredX(width, text)
     return math.max(1, math.floor((width - #tostring(text)) / 2) + 1)
 end
 
+local function framedPanel(target, x1, y1, x2, y2, border, background, accent)
+    local screenWidth, screenHeight = target.getSize()
+    x1 = common.clamp(math.floor(x1), 1, screenWidth)
+    x2 = common.clamp(math.floor(x2), x1, screenWidth)
+    y1 = common.clamp(math.floor(y1), 1, screenHeight)
+    y2 = common.clamp(math.floor(y2), y1, screenHeight)
+    border = border or colors.gray
+    background = background or colors.black
+
+    paintutils.drawFilledBox(x1, y1, x2, y2, border)
+    if x2 - x1 >= 2 and y2 - y1 >= 2 then
+        paintutils.drawFilledBox(x1 + 1, y1 + 1, x2 - 1, y2 - 1, background)
+    end
+    if accent then
+        paintutils.drawFilledBox(x1, y1, x1, y2, accent)
+    end
+end
+
 local function connectionStatus()
     if not connected then
         return "OFFLINE", colors.red
@@ -314,6 +363,15 @@ local function navigationTop(height)
     return height >= 16 and height - 2 or height
 end
 
+local function noticeArea(height)
+    local bottom = navigationTop(height) - 1
+    if bottom < 4 then
+        return bottom, bottom
+    end
+    local rows = height >= 13 and 2 or 1
+    return math.max(4, bottom - rows + 1), bottom
+end
+
 local function baseScreen(target, title, showBalance)
     local width, height = target.getSize()
     target.setBackgroundColor(colors.black)
@@ -321,7 +379,7 @@ local function baseScreen(target, title, showBalance)
     target.clear()
     paintutils.drawFilledBox(1, 1, width, 1, colors.blue)
     local status, statusColor = connectionStatus()
-    local header = "HACKER NET // " .. title
+    local header = common.NETWORK_LABEL .. " // " .. title
     local statusX = math.max(2, width - #status)
     writeAt(target, 2, 1, header, colors.cyan, colors.blue, math.max(1, statusX - 3))
     writeAt(target, statusX, 1, status, statusColor, colors.blue, math.max(1, width - statusX + 1))
@@ -344,16 +402,21 @@ local function baseScreen(target, title, showBalance)
         end
         writeAt(target, 1, 3, string.rep("-", width), colors.gray, colors.black)
     end
-    return width, height, math.min(height, 4), math.max(4, navigationTop(height) - 1)
+    local footerTop = noticeArea(height)
+    return width, height, math.min(height, 4), math.max(4, footerTop - 1)
 end
 
 local function drawNavigation(target, display, width, height)
     local y1 = navigationTop(height)
     local y2 = height
     local each = math.max(4, math.floor(width / #PAGE_ORDER))
+    paintutils.drawFilledBox(1, y1, width, y2, colors.black)
     for index, pageName in ipairs(PAGE_ORDER) do
         local x1 = (index - 1) * each + 1
         local x2 = index == #PAGE_ORDER and width or math.min(width, x1 + each - 1)
+        if index < #PAGE_ORDER then
+            x2 = math.max(x1, x2 - 1)
+        end
         local active = page == pageName
         button(
             target,
@@ -373,61 +436,36 @@ end
 
 local function drawBanner(target, width, height)
     local current = activeBanner()
-    if not current or height < 7 then
+    local y1, y2 = noticeArea(height)
+    if y1 < 1 or y2 < y1 then
         return
     end
-    local navTop = navigationTop(height)
-    local y1 = common.clamp(math.floor(height / 2) - 1, 3, math.max(3, navTop - 3))
-    local y2 = math.min(navTop - 1, y1 + 2)
-    local foreground = current.color == colors.gray and colors.white or colors.black
-    paintutils.drawFilledBox(1, y1, width, y2, current.color)
-    writeAt(
-        target,
-        centeredX(width, current.title),
-        y1,
-        current.title,
-        foreground,
-        current.color,
-        width
-    )
+
+    local panelColor = current and current.color or colors.blue
+    local title = current and current.title or "SYSTEM STATUS"
+    local detail = current and current.detail or notice
+    local titleForeground = panelColor == colors.gray and colors.white or colors.black
+    paintutils.drawFilledBox(1, y1, width, y1, panelColor)
+    writeAt(target, centeredX(width, title), y1, title, titleForeground, panelColor, width)
+
     if y2 > y1 then
-        local detail = current.detail
-        local lines = {}
-        while detail ~= "" and #lines < (y2 - y1) do
-            local line = detail:sub(1, width)
-            if #detail > width then
-                local splitAt
-                for index = #line, 1, -1 do
-                    local character = line:sub(index, index)
-                    if character == " " or character == "|" then
-                        splitAt = index
-                        break
-                    end
-                end
-                if splitAt and splitAt > math.floor(width / 2) then
-                    line = detail:sub(1, splitAt)
-                    detail = detail:sub(splitAt + 1)
-                else
-                    detail = detail:sub(width + 1)
-                end
-            else
-                detail = ""
-            end
-            line = line:gsub("^%s+", ""):gsub("%s+$", "")
-            lines[#lines + 1] = line
+        paintutils.drawFilledBox(1, y1 + 1, width, y2, colors.black)
+        paintutils.drawFilledBox(1, y1 + 1, 1, y2, panelColor)
+        paintutils.drawFilledBox(width, y1 + 1, width, y2, panelColor)
+        detail = tostring(detail or ""):gsub("^%s+", ""):gsub("%s+$", "")
+        local available = math.max(1, width - 4)
+        if #detail > available then
+            detail = detail:sub(1, math.max(1, available - 3)) .. "..."
         end
-        local firstRow = y1 + 1
-        for index, line in ipairs(lines) do
-            writeAt(
-                target,
-                centeredX(width, line),
-                firstRow + index - 1,
-                line,
-                foreground,
-                current.color,
-                width
-            )
-        end
+        writeAt(
+            target,
+            centeredX(width, detail),
+            y1 + 1,
+            detail,
+            current and colors.white or noticeColor,
+            colors.black,
+            available
+        )
     end
 end
 
@@ -470,18 +508,30 @@ local function drawMain(target, display)
             width - 3
         )
     end
+    if top + 2 <= bottom then
+        local critical = math.floor(((tonumber(account.criticalChance) or 0) * 100) + 0.5)
+        local chainText = "OFF"
+        if tonumber(account.chainInterval) and tonumber(account.chainInterval) > 0 then
+            chainText = tostring(account.chainProgress or 0) .. "/" .. tostring(account.chainInterval)
+        end
+        writeAt(
+            target,
+            2,
+            top + 2,
+            "CRIT " .. tostring(critical) .. "% x4  //  CHAIN " .. chainText,
+            colors.purple,
+            colors.black,
+            width - 3
+        )
+    end
 
     local enabled = isPlayable()
     local label = not connected and "HOST OFFLINE"
         or server.paused and "HOST PAUSED"
         or "EXECUTE HACK  +" .. common.formatNumber(account.clickValue)
-    local buttonTop = math.min(bottom, top + 3)
+    local buttonTop = math.min(bottom, top + 4)
     local buttonBottom = math.max(buttonTop, bottom - 1)
     button(target, display, "click", 3, buttonTop, width - 2, buttonBottom, label, colors.cyan, enabled)
-
-    if bottom >= top then
-        writeAt(target, 2, bottom, notice, noticeColor, colors.black, width - 3)
-    end
     finishScreen(target, display, width, height)
 end
 
@@ -492,14 +542,18 @@ local function drawCores(target, display)
     end
     local width, height, top, bottom = baseScreen(target, "CORE MARKET", true)
     local cores = account.cores or {}
-    local cardRows = height >= 18 and 3 or 2
     local listTop = math.min(bottom, top + 2)
-    local listBottom = math.max(listTop, bottom - 1)
-    local perPage = math.max(1, math.floor((listBottom - listTop + 1) / cardRows))
+    local listBottom = math.max(listTop, bottom)
+    local availableRows = math.max(1, listBottom - listTop + 1)
+    local columns = width >= 48 and 2 or 1
+    local cardRows = availableRows >= 8 and 4 or math.max(3, math.min(4, availableRows))
+    local gridRows = math.max(1, math.floor(availableRows / cardRows))
+    local perPage = math.max(1, columns * gridRows)
     local maxPage = math.max(1, math.ceil(#cores / perPage))
     corePage = common.clamp(corePage, 1, maxPage)
     local first = (corePage - 1) * perPage + 1
     local last = math.min(#cores, first + perPage - 1)
+    local visibleCount = math.max(0, last - first + 1)
 
     writeAt(
         target,
@@ -523,24 +577,54 @@ local function drawCores(target, display)
         true
     )
 
-    local y = listTop
+    local pagerY = math.min(bottom, top + 1)
+    if maxPage > 1 then
+        button(target, display, "core_prev", 2, pagerY, 9, pagerY, "< PREV", colors.blue, corePage > 1)
+        local pageText = "CORE CATALOG  //  PAGE " .. corePage .. "/" .. maxPage
+        writeAt(target, centeredX(width, pageText), pagerY, pageText, colors.lightGray)
+        button(target, display, "core_next", width - 8, pagerY, width - 1, pagerY, "NEXT >", colors.blue, corePage < maxPage)
+    else
+        local catalogText = tostring(#cores) .. " CORE TYPES  //  SELECT A FRAMED BUY CONTROL"
+        writeAt(target, centeredX(width, catalogText), pagerY, catalogText, colors.gray, colors.black, width - 2)
+    end
+
+    local contentLeft = 2
+    local contentRight = width - 1
+    local horizontalGap = columns > 1 and 1 or 0
+    local contentWidth = math.max(1, contentRight - contentLeft + 1)
+    local cardWidth = math.max(8, math.floor((contentWidth - horizontalGap * (columns - 1)) / columns))
+    local usedRows = math.max(1, math.ceil(math.max(1, visibleCount) / columns))
+    local spareRows = math.max(0, availableRows - usedRows * cardRows)
+    local verticalGap = math.floor(spareRows / (usedRows + 1))
+    local startY = listTop + verticalGap
+
     for index = first, last do
         local core = cores[index]
+        local position = index - first
+        local row = math.floor(position / columns)
+        local column = position % columns
+        local itemsBeforeRow = row * columns
+        local itemsInRow = math.min(columns, visibleCount - itemsBeforeRow)
+        local rowWidth = itemsInRow * cardWidth + math.max(0, itemsInRow - 1) * horizontalGap
+        local rowStart = contentLeft + math.floor((contentWidth - rowWidth) / 2)
+        local x1 = rowStart + column * (cardWidth + horizontalGap)
+        local x2 = math.min(contentRight, x1 + cardWidth - 1)
+        local y1 = startY + row * (cardRows + verticalGap)
+        local y2 = math.min(listBottom, y1 + cardRows - 1)
         local owned = "x" .. tostring(core.owned)
         local rate = "+" .. common.formatNumber(core.rate) .. "/S EACH"
+        local accent = colorByName(core.color, colors.cyan)
+        framedPanel(target, x1, y1, x2, y2, colors.gray, colors.black, accent)
         writeAt(
             target,
-            2,
-            y,
+            x1 + 2,
+            y1,
             core.name,
-            colorByName(core.color, colors.white),
-            colors.black,
-            math.max(1, width - #owned - 4)
+            accent,
+            colors.gray,
+            math.max(1, x2 - x1 - #owned - 3)
         )
-        writeAt(target, math.max(2, width - #owned), y, owned, colors.lightGray)
-        if cardRows == 3 and y + 1 <= listBottom then
-            writeAt(target, 3, y + 1, rate, colors.lightGray, colors.black, width - 4)
-        end
+        writeAt(target, math.max(x1 + 2, x2 - #owned), y1, owned, colors.white, colors.gray, #owned)
 
         local quote = displayUtil.coreQuote(core, buyAmount, account.data, isPlayable())
         local background = quote.state == "affordable" and colors.lime
@@ -550,41 +634,59 @@ local function drawCores(target, display)
         if quote.state == "offline" then
             label = "HOST OFFLINE"
         elseif quote.state == "locked" then
-            label = "LOCKED | LIFETIME " .. common.formatNumber(core.unlock)
+            label = "LOCK " .. common.formatNumber(core.unlock) .. " LIFETIME"
         elseif buyAmount == "max" and quote.quantity > 0 then
-            label = "BUY MAX x" .. tostring(quote.quantity) .. " | " .. common.formatNumber(quote.cost)
-        elseif quote.state == "short" and width >= 38 then
-            label = "NEED " .. common.formatNumber(quote.cost) .. " | SHORT " .. common.formatNumber(quote.short)
+            label = "BUY x" .. tostring(quote.quantity) .. "  " .. common.formatNumber(quote.cost)
+        elseif quote.state == "short" then
+            label = "SHORT " .. common.formatNumber(quote.short)
         else
-            label = "BUY " .. tostring(buyAmount):upper() .. " | " .. common.formatNumber(quote.cost)
+            label = "BUY x" .. tostring(quote.quantity) .. "  " .. common.formatNumber(quote.cost)
         end
-        local purchaseY = math.min(listBottom, y + cardRows - 1)
+
+        local purchaseY = math.max(y1, y2 - 1)
+        if y1 + 1 < purchaseY then
+            local detail = quote.state == "locked"
+                and ("UNLOCK AT " .. common.formatNumber(core.unlock) .. " LIFETIME")
+                or (rate .. "  //  COST " .. common.formatNumber(quote.cost))
+            writeAt(
+                target,
+                x1 + 2,
+                y1 + 1,
+                detail,
+                quote.state == "locked" and colors.orange or colors.lightGray,
+                colors.black,
+                math.max(1, x2 - x1 - 2)
+            )
+        end
         button(
             target,
             display,
             "buy_core",
-            2,
+            x1 + 1,
             purchaseY,
-            width - 1,
+            x2 - 1,
             purchaseY,
             label,
             background,
             isPlayable() and core.unlocked == true,
             core.id
         )
-        y = y + cardRows
     end
 
-    if maxPage > 1 and bottom >= top then
-        button(target, display, "core_prev", 2, bottom, 9, bottom, "< PREV", colors.blue, corePage > 1)
-        local pageText = "PAGE " .. corePage .. "/" .. maxPage
-        writeAt(target, centeredX(width, pageText), bottom, pageText, colors.lightGray)
-        button(target, display, "core_next", width - 8, bottom, width - 1, bottom, "NEXT >", colors.blue, corePage < maxPage)
-    else
-        writeAt(target, 2, bottom, notice, noticeColor, colors.black, width - 3)
+    if #cores == 0 then
+        writeAt(target, 2, math.floor((listTop + listBottom) / 2), "Waiting for the host core catalog...", colors.orange)
     end
     finishScreen(target, display, width, height)
 end
+
+local UPGRADE_SHORT_NAMES = {
+    click = "CLICK PAYLOAD",
+    critical = "CRITICAL EXPLOIT",
+    chain = "EXPLOIT CHAIN",
+    overclock = "CORE OVERCLOCK",
+    cooling = "COOLING ARRAY",
+    fabrication = "FAB OPTIMIZER",
+}
 
 local function drawPower(target, display)
     if not account then
@@ -592,60 +694,185 @@ local function drawPower(target, display)
         return
     end
     local width, height, top, bottom = baseScreen(target, "UPGRADES", true)
-    local available = math.max(2, bottom - top + 1)
-    local gap = available >= 10 and 1 or 0
-    local firstHeight = math.max(2, math.floor((available - gap) / 2))
-    local firstBottom = math.min(bottom, top + firstHeight - 1)
-    local secondTop = math.min(bottom, firstBottom + gap + 1)
-
-    local function upgradeCard(y1, y2, title, description, cost, upgradeId)
-        paintutils.drawFilledBox(2, y1, width - 1, y1, colors.blue)
-        writeAt(target, 3, y1, title, colors.cyan, colors.blue, width - 4)
-        if y1 + 1 <= y2 then
-            writeAt(target, 3, y1 + 1, description, colors.lightGray, colors.black, width - 4)
+    local each = math.max(5, math.floor(width / #UPGRADE_CATEGORIES))
+    paintutils.drawFilledBox(1, top, width, top, colors.black)
+    for index, category in ipairs(UPGRADE_CATEGORIES) do
+        local x1 = (index - 1) * each + 1
+        local x2 = index == #UPGRADE_CATEGORIES and width or math.min(width, x1 + each - 1)
+        if index < #UPGRADE_CATEGORIES then
+            x2 = math.max(x1, x2 - 1)
         end
-        local state, short = displayUtil.affordability(account.data, cost, true, isPlayable())
+        button(
+            target,
+            display,
+            "upgrade_category",
+            x1,
+            top,
+            x2,
+            top,
+            category.name,
+            upgradeCategory == category.id and colors.purple or colors.blue,
+            true,
+            category.id
+        )
+    end
+
+    local categoryUpgrades = {}
+    for _, upgrade in ipairs(account.upgrades or {}) do
+        if upgrade.category == upgradeCategory then
+            categoryUpgrades[#categoryUpgrades + 1] = upgrade
+        end
+    end
+
+    local listTop = math.min(bottom, top + 1)
+    local listBottom = math.max(listTop, bottom)
+    local columns = width >= 48 and 2 or 1
+    local cardRows = columns > 1 and 5 or 4
+    local availableRows = math.max(1, listBottom - listTop + 1)
+    local gridRows = math.max(1, math.floor(availableRows / cardRows))
+    local perPage = math.max(1, columns * gridRows)
+    local maxPage = math.max(1, math.ceil(#categoryUpgrades / perPage))
+    local footerY
+    if maxPage > 1 and availableRows > cardRows then
+        footerY = listBottom
+        listBottom = listBottom - 1
+        availableRows = math.max(1, listBottom - listTop + 1)
+        gridRows = math.max(1, math.floor(availableRows / cardRows))
+        perPage = math.max(1, columns * gridRows)
+        maxPage = math.max(1, math.ceil(#categoryUpgrades / perPage))
+    end
+    upgradePage = common.clamp(upgradePage, 1, maxPage)
+    local first = (upgradePage - 1) * perPage + 1
+    local last = math.min(#categoryUpgrades, first + perPage - 1)
+    local visibleCount = math.max(0, last - first + 1)
+
+    local contentLeft = 2
+    local contentRight = width - 1
+    local horizontalGap = columns > 1 and 1 or 0
+    local contentWidth = math.max(1, contentRight - contentLeft + 1)
+    local cardWidth = math.max(8, math.floor((contentWidth - horizontalGap * (columns - 1)) / columns))
+    local usedRows = math.max(1, math.ceil(math.max(1, visibleCount) / columns))
+    local spareRows = math.max(0, availableRows - usedRows * cardRows)
+    local verticalGap = math.floor(spareRows / (usedRows + 1))
+    local startY = listTop + verticalGap
+
+    local function upgradeCard(x1, y1, x2, y2, upgrade)
+        local levelText = "LV." .. tostring(upgrade.level)
+        if upgrade.maxLevel then
+            levelText = levelText .. "/" .. tostring(upgrade.maxLevel)
+        end
+        local accent = colorByName(upgrade.color, colors.cyan)
+        framedPanel(target, x1, y1, x2, y2, colors.gray, colors.black, accent)
+        local upgradeName = tostring(upgrade.name):upper()
+        if x2 - x1 + 1 < 30 then
+            upgradeName = UPGRADE_SHORT_NAMES[upgrade.id] or upgradeName
+        end
+        writeAt(
+            target,
+            x1 + 2,
+            y1,
+            upgradeName,
+            accent,
+            colors.gray,
+            math.max(1, x2 - x1 - #levelText - 3)
+        )
+        writeAt(target, math.max(x1 + 2, x2 - #levelText), y1, levelText, colors.white, colors.gray, #levelText)
+
+        local purchaseY = math.max(y1, y2 - 1)
+        if y1 + 1 < purchaseY then
+            local currentText = "NOW  " .. tostring(upgrade.effect)
+            if y1 + 2 >= purchaseY then
+                currentText = upgrade.maxed
+                    and ("MAX  " .. tostring(upgrade.effect))
+                    or (tostring(upgrade.effect) .. "  >  " .. tostring(upgrade.nextEffect))
+            end
+            writeAt(
+                target,
+                x1 + 2,
+                y1 + 1,
+                currentText,
+                colors.lightGray,
+                colors.black,
+                math.max(1, x2 - x1 - 2)
+            )
+        end
+        if y1 + 2 < purchaseY then
+            local nextText = upgrade.maxed and "MAXIMUM EFFECT REACHED"
+                or "NEXT " .. tostring(upgrade.nextEffect)
+            writeAt(
+                target,
+                x1 + 2,
+                y1 + 2,
+                nextText,
+                upgrade.maxed and colors.lime or colors.cyan,
+                colors.black,
+                math.max(1, x2 - x1 - 2)
+            )
+        end
+
+        local state, short
+        if upgrade.maxed then
+            state, short = "maxed", 0
+        elseif not upgrade.unlocked then
+            state, short = "locked", math.max(0, (upgrade.unlock or 0) - (account.lifetimeData or 0))
+        else
+            state, short = displayUtil.affordability(account.data, upgrade.cost, true, isPlayable())
+        end
         local background = state == "affordable" and colors.lime
             or state == "short" and colors.red
             or colors.gray
-        local label = state == "offline" and "HOST OFFLINE"
-            or state == "short" and (
-                "NEED " .. common.formatNumber(cost) .. " | SHORT " .. common.formatNumber(short)
-            )
-            or "PURCHASE | " .. common.formatNumber(cost) .. " DATA"
-        local buttonTop = math.min(y2, y1 + 2)
-        local buttonBottom = y2
+        local label
+        if state == "maxed" then
+            label = "MAX LEVEL"
+        elseif state == "locked" then
+            label = "LOCK " .. common.formatNumber(upgrade.unlock) .. " LIFETIME"
+        elseif state == "offline" then
+            label = "HOST OFFLINE"
+        elseif state == "short" then
+            label = "SHORT " .. common.formatNumber(short)
+        else
+            label = "BUY  " .. common.formatNumber(upgrade.cost) .. " DATA"
+        end
         button(
             target,
             display,
             "buy_upgrade",
-            2,
-            buttonTop,
-            width - 1,
-            buttonBottom,
+            x1 + 1,
+            purchaseY,
+            x2 - 1,
+            purchaseY,
             label,
             background,
-            isPlayable(),
-            upgradeId
+            isPlayable() and upgrade.unlocked and not upgrade.maxed,
+            upgrade.id
         )
     end
 
-    upgradeCard(
-        top,
-        firstBottom,
-        "CLICK PAYLOAD  LV." .. tostring(account.clickLevel),
-        "+" .. common.formatNumber(account.clickValue) .. " DATA PER HACK",
-        account.clickUpgradeCost,
-        "click"
-    )
-    upgradeCard(
-        secondTop,
-        bottom,
-        "CORE OVERCLOCK  LV." .. tostring(account.overclockLevel),
-        "PASSIVE OUTPUT x" .. tostring(account.overclockMultiplier),
-        account.overclockCost,
-        "overclock"
-    )
+    for index = first, last do
+        local position = index - first
+        local row = math.floor(position / columns)
+        local column = position % columns
+        local itemsBeforeRow = row * columns
+        local itemsInRow = math.min(columns, visibleCount - itemsBeforeRow)
+        local rowWidth = itemsInRow * cardWidth + math.max(0, itemsInRow - 1) * horizontalGap
+        local rowStart = contentLeft + math.floor((contentWidth - rowWidth) / 2)
+        local x1 = rowStart + column * (cardWidth + horizontalGap)
+        local x2 = math.min(contentRight, x1 + cardWidth - 1)
+        local y1 = startY + row * (cardRows + verticalGap)
+        local y2 = math.min(listBottom, y1 + cardRows - 1)
+        upgradeCard(x1, y1, x2, y2, categoryUpgrades[index])
+    end
+
+    if #categoryUpgrades == 0 then
+        writeAt(target, 2, listTop, "Host update required for this upgrade category.", colors.orange, colors.black, width - 3)
+    end
+    if maxPage > 1 then
+        footerY = footerY or listBottom
+        button(target, display, "upgrade_prev", 2, footerY, 9, footerY, "< PREV", colors.blue, upgradePage > 1)
+        local pageText = "PAGE " .. upgradePage .. "/" .. maxPage
+        writeAt(target, centeredX(width, pageText), footerY, pageText, colors.lightGray)
+        button(target, display, "upgrade_next", width - 8, footerY, width - 1, footerY, "NEXT >", colors.blue, upgradePage < maxPage)
+    end
     finishScreen(target, display, width, height)
 end
 
@@ -683,8 +910,12 @@ local function drawStats(target, display)
         { "LIFETIME DATA", common.formatNumber(account.lifetimeData) },
         { "TOTAL CLICKS", common.formatNumber(account.totalClicks) },
         { "CLICK POWER", common.formatNumber(account.clickValue) },
+        { "CRITICAL", tostring(math.floor(((account.criticalChance or 0) * 100) + 0.5)) .. "% x4" },
+        { "CRITICAL HITS", common.formatNumber(account.criticalHits or 0) },
+        { "CHAIN BURSTS", common.formatNumber(account.chainBursts or 0) },
         { "CORE OUTPUT", common.formatNumber(account.coreRate) .. "/s" },
         { "OVERCLOCK", "x" .. tostring(account.overclockMultiplier) },
+        { "CORE DISCOUNT", tostring(math.floor(((account.fabricationDiscount or 0) * 100) + 0.5)) .. "%" },
     }
     for index, row in ipairs(lines) do
         local y = top + index - 1
@@ -705,7 +936,7 @@ local function drawNetwork(target, display)
         { "ACCOUNT", account and account.id or "PENDING", colors.white },
         { "COMPUTER", "#" .. tostring(os.getComputerID()), colors.white },
         { "HOST", serverId and ("#" .. serverId) or "NOT FOUND", colors.white },
-        { "SERVER", server.name or config.hostname, colors.white },
+        { "SERVER", common.NETWORK_LABEL, colors.white },
         { "PLAYERS", tostring(server.accounts or 0), colors.white },
         { "ACTIVE", tostring(server.activeClients or 0), colors.white },
         { "SAVES", tostring(server.saveCounter or 0), colors.white },
@@ -856,35 +1087,115 @@ local function renderTerminalStatus(monitorCount)
     local width, height = nativeTerm.getSize()
     local status = connected and (server.paused and "PAUSED" or "ONLINE") or "OFFLINE"
     local statusColor = not connected and colors.red or server.paused and colors.orange or colors.lime
+    local mainMonitor = config.primaryMonitor or "NONE"
 
     nativeTerm.setBackgroundColor(colors.black)
     nativeTerm.setTextColor(colors.white)
     nativeTerm.clear()
     writeAt(nativeTerm, 1, 1, string.rep(" ", width), colors.white, colors.blue)
-    writeAt(nativeTerm, 2, 1, "HACKER NET // CLIENT", colors.cyan, colors.blue, math.max(1, width - 2))
-    writeAt(nativeTerm, 2, 3, "STATUS", colors.cyan)
-    writeAt(nativeTerm, 13, 3, status, statusColor, colors.black, math.max(1, width - 13))
-    writeAt(nativeTerm, 2, 4, "COMPUTER", colors.cyan)
-    writeAt(nativeTerm, 13, 4, "#" .. tostring(os.getComputerID()), colors.white, colors.black, math.max(1, width - 13))
-    writeAt(nativeTerm, 2, 5, "HOST", colors.cyan)
-    writeAt(nativeTerm, 13, 5, serverId and ("#" .. tostring(serverId)) or "SEARCHING", colors.white, colors.black, math.max(1, width - 13))
-    writeAt(nativeTerm, 2, 6, "MONITORS", colors.cyan)
-    writeAt(nativeTerm, 13, 6, tostring(monitorCount) .. " ACTIVE", colors.white, colors.black, math.max(1, width - 13))
-    if height >= 8 then
-        writeAt(nativeTerm, 2, 8, "Game UI is running on the monitor.", colors.lightGray, colors.black, math.max(1, width - 2))
-    end
-    if height >= 10 then
-        writeAt(nativeTerm, 2, 10, "M monitors  U update  Q exit", colors.cyan, colors.black, math.max(1, width - 2))
+    writeAt(nativeTerm, 2, 1, common.NETWORK_LABEL .. " // CLIENT", colors.cyan, colors.blue, math.max(1, width - #status - 5))
+    writeAt(nativeTerm, math.max(2, width - #status), 1, status, statusColor, colors.blue)
+
+    writeAt(nativeTerm, 2, 3, account and account.displayName or config.playerName, colors.cyan, colors.black, math.max(1, width - 18))
+    writeAt(
+        nativeTerm,
+        math.max(2, width - #(account and account.rank or "CONNECTING") - 1),
+        3,
+        account and account.rank or "CONNECTING",
+        colors.lightGray
+    )
+    writeAt(nativeTerm, 2, 5, "DATA", colors.lightGray)
+    writeAt(nativeTerm, 12, 5, account and common.formatNumber(account.data) or "--", colors.white)
+    writeAt(nativeTerm, math.max(25, math.floor(width / 2)), 5, "OUTPUT", colors.lightGray)
+    writeAt(
+        nativeTerm,
+        math.max(34, math.floor(width / 2) + 9),
+        5,
+        account and (common.formatNumber(account.coreRate) .. "/s") or "--",
+        colors.cyan,
+        colors.black,
+        math.max(1, width - 34)
+    )
+    writeAt(nativeTerm, 2, 6, "HACK POWER", colors.lightGray)
+    writeAt(nativeTerm, 12, 6, account and ("+" .. common.formatNumber(account.clickValue)) or "--", colors.white)
+    writeAt(nativeTerm, math.max(25, math.floor(width / 2)), 6, "COMPUTER", colors.lightGray)
+    writeAt(nativeTerm, math.max(34, math.floor(width / 2) + 9), 6, "#" .. tostring(os.getComputerID()), colors.white)
+    writeAt(nativeTerm, 2, 7, "HOST", colors.lightGray)
+    writeAt(nativeTerm, 12, 7, serverId and ("#" .. tostring(serverId)) or "SEARCHING", colors.white)
+    writeAt(nativeTerm, math.max(25, math.floor(width / 2)), 7, "MAIN", colors.lightGray)
+    writeAt(
+        nativeTerm,
+        math.max(34, math.floor(width / 2) + 9),
+        7,
+        mainMonitor,
+        colors.white,
+        colors.black,
+        math.max(1, width - 34)
+    )
+
+    local quickTop = math.min(height, 9)
+    local quickBottom = math.min(height, 11)
+    button(
+        nativeTerm,
+        "__terminal",
+        "click",
+        2,
+        quickTop,
+        width - 1,
+        quickBottom,
+        isPlayable() and ("QUICK HACK  +" .. common.formatNumber(account.clickValue)) or "HOST OFFLINE",
+        colors.cyan,
+        isPlayable()
+    )
+
+    local controlsTop = math.min(height, 13)
+    local controlsBottom = math.min(height, 15)
+    local each = math.max(6, math.floor((width - 2) / 4))
+    button(nativeTerm, "__terminal", "terminal_mode", 2, controlsTop, 1 + each, controlsBottom, "MODE", colors.purple, true)
+    button(nativeTerm, "__terminal", "configure", 2 + each, controlsTop, 1 + each * 2, controlsBottom, "MONITORS", colors.blue, true)
+    button(nativeTerm, "__terminal", "reconnect", 2 + each * 2, controlsTop, 1 + each * 3, controlsBottom, "RECONNECT", colors.lightBlue, true)
+    button(nativeTerm, "__terminal", "update", 2 + each * 3, controlsTop, width - 1, controlsBottom, "UPDATE", colors.lime, true)
+
+    if height >= 17 then
+        writeAt(
+            nativeTerm,
+            2,
+            17,
+            "MODE " .. tostring(config.terminalMode):upper()
+                .. "  //  " .. tostring(monitorCount) .. " MONITOR(S)  //  T CYCLES MODE",
+            colors.cyan,
+            colors.black,
+            width - 2
+        )
     end
 end
 
 local function renderAll()
     hitboxes = {}
     local monitorCount = activeMonitorCount()
-    if common.terminalUsesGameScreen(monitorCount, config.terminalMirrorConfigured, config.useTerminal) then
+    if monitorCount == 0 or config.terminalMode == "full" then
         renderOn(nativeTerm, "__terminal", "mirror")
+    elseif config.terminalMode == "profile" then
+        renderOn(nativeTerm, "__terminal", "stats")
+    elseif config.terminalMode == "network" then
+        renderOn(nativeTerm, "__terminal", "status")
     else
         renderTerminalStatus(monitorCount)
+    end
+    if monitorCount > 0 and config.terminalMode ~= "companion" then
+        local width = nativeTerm.getSize()
+        button(
+            nativeTerm,
+            "__terminal",
+            "terminal_mode",
+            math.max(2, width - 8),
+            2,
+            width - 1,
+            2,
+            "MODE",
+            colors.purple,
+            true
+        )
     end
 
     for name, entry in pairs(displayMonitors) do
@@ -921,6 +1232,31 @@ local function performAction(key, payload)
     elseif key == "buy_upgrade" then
         if isPlayable() then
             send("buy_upgrade", { upgradeId = payload })
+        end
+    elseif key == "upgrade_category" then
+        upgradeCategory = payload
+        upgradePage = 1
+    elseif key == "upgrade_prev" then
+        upgradePage = math.max(1, upgradePage - 1)
+    elseif key == "upgrade_next" then
+        upgradePage = upgradePage + 1
+    elseif key == "terminal_mode" then
+        local current = 1
+        for index, mode in ipairs(TERMINAL_MODES) do
+            if config.terminalMode == mode then
+                current = index
+                break
+            end
+        end
+        local oldMode = config.terminalMode
+        local oldUseTerminal = config.useTerminal
+        config.terminalMode = TERMINAL_MODES[(current % #TERMINAL_MODES) + 1]
+        config.useTerminal = config.terminalMode == "full"
+        local saved, saveError = common.saveConfig(config)
+        if not saved then
+            config.terminalMode = oldMode
+            config.useTerminal = oldUseTerminal
+            setNotice("Could not save terminal mode: " .. tostring(saveError), colors.red)
         end
     elseif key == "core_prev" then
         corePage = math.max(1, corePage - 1)
@@ -979,8 +1315,7 @@ while running do
     elseif event[1] == "monitor_touch" then
         handleTouch(event[2], event[3], event[4])
         renderAll()
-    elseif event[1] == "mouse_click"
-        and common.terminalUsesGameScreen(activeMonitorCount(), config.terminalMirrorConfigured, config.useTerminal) then
+    elseif event[1] == "mouse_click" then
         handleTouch("__terminal", event[3], event[4])
         renderAll()
     elseif event[1] == "key" then
@@ -1003,6 +1338,8 @@ while running do
             performAction("configure")
         elseif key == keys.u then
             performAction("update")
+        elseif key == keys.t then
+            performAction("terminal_mode")
         elseif key == keys.q then
             running = false
         end

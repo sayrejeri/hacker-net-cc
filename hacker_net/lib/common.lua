@@ -6,7 +6,9 @@ common.VERSION_URL = "https://raw.githubusercontent.com/sayrejeri/hacker-net-cc/
 common.INSTALLER_URL = "https://raw.githubusercontent.com/sayrejeri/hacker-net-cc/main/install.lua"
 common.PROTOCOL = "hacker_net:v2"
 common.APP = "HACKER_NET"
-common.DEFAULT_HOSTNAME = "hacker-net"
+common.DEFAULT_HOSTNAME = "htp"
+common.LEGACY_DEFAULT_HOSTNAME = "hacker-net"
+common.NETWORK_LABEL = "HTP NETWORK"
 common.MAX_VALUE = 9000000000000000
 
 local requestCounter = 0
@@ -112,6 +114,32 @@ function common.formatNumber(value)
         end
     end
     return (negative and "-" or "") .. tostring(math.floor(value + 0.00001))
+end
+
+function common.formatDuration(seconds)
+    seconds = math.max(0, math.floor(tonumber(seconds) or 0))
+    local days = math.floor(seconds / 86400)
+    local hours = math.floor((seconds % 86400) / 3600)
+    local minutes = math.floor((seconds % 3600) / 60)
+    local remaining = seconds % 60
+    if days > 0 then
+        return ("%dd %02dh"):format(days, hours)
+    elseif hours > 0 then
+        return ("%dh %02dm"):format(hours, minutes)
+    elseif minutes > 0 then
+        return ("%dm %02ds"):format(minutes, remaining)
+    end
+    return tostring(remaining) .. "s"
+end
+
+function common.normalizeHostname(value)
+    local hostname = tostring(value or ""):lower()
+    hostname = hostname:gsub("[%c%s]+", "-"):gsub("[^%w_%-]", "")
+    hostname = hostname:gsub("^%-+", ""):gsub("%-+$", "")
+    if hostname == "" or hostname == common.LEGACY_DEFAULT_HOSTNAME then
+        return common.DEFAULT_HOSTNAME, true
+    end
+    return hostname, false
 end
 
 function common.findPeripheralNames(peripheralType)
@@ -236,8 +264,16 @@ function common.loadConfig()
     if not config then
         return nil, err
     end
+    local hostname, migrated = common.normalizeHostname(config.hostname)
+    config.hostname = hostname
     config.monitors = type(config.monitors) == "table" and config.monitors or {}
     config.monitorScale = type(config.monitorScale) == "table" and config.monitorScale or {}
+    if migrated then
+        local saved, saveError = common.writeTableAtomic(common.CONFIG_PATH, config)
+        if not saved then
+            config.hostnameMigrationError = tostring(saveError)
+        end
+    end
     return config
 end
 

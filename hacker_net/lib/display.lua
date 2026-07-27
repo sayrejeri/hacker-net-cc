@@ -10,13 +10,13 @@ local SIDE_ORDER = {
 }
 
 local ROLE_MINIMUMS = {
-    main = { 40, 15 },
-    mirror = { 40, 15 },
-    cores = { 42, 15 },
+    main = { 40, 16 },
+    mirror = { 40, 16 },
+    cores = { 42, 16 },
     leaderboard = { 32, 12 },
     stats = { 34, 14 },
     status = { 36, 14 },
-    host = { 38, 14 },
+    host = { 46, 18 },
 }
 
 local function contains(values, expected)
