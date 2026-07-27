@@ -239,13 +239,29 @@ function economy.applyProduction(account, seconds)
     return amount
 end
 
+local function notEnoughData(account, cost)
+    cost = math.max(0, tonumber(cost) or 0)
+    local balance = math.max(0, tonumber(account.data) or 0)
+    return {
+        code = "not_enough_data",
+        need = cost,
+        balance = balance,
+        short = math.max(0, cost - balance),
+    }
+end
+
 function economy.buyCore(account, coreId, requestedAmount)
     local core = coreById[coreId]
     if not core then
-        return false, "Unknown core"
+        return false, "Unknown core", { code = "unknown_core" }
     end
     if account.lifetimeData < core.unlock then
-        return false, "Core is still locked"
+        return false, "Core is still locked", {
+            code = "core_locked",
+            needLifetime = core.unlock,
+            lifetime = account.lifetimeData,
+            short = math.max(0, core.unlock - account.lifetimeData),
+        }
     end
     local amount
     if requestedAmount == "max" then
@@ -256,46 +272,65 @@ function economy.buyCore(account, coreId, requestedAmount)
     local cost, purchasable = economy.coreBulkCost(account, coreId, amount)
     amount = purchasable
     if amount < 1 then
-        return false, "Not enough data"
+        return false, "Not enough data", notEnoughData(account, economy.coreCost(account, coreId))
     end
     if account.data < cost then
-        return false, "Not enough data"
+        return false, "Not enough data", notEnoughData(account, cost)
     end
     account.data = account.data - cost
     account.cores[coreId] = (account.cores[coreId] or 0) + amount
-    return true, core.name .. " x" .. amount .. " acquired"
+    return true, core.name .. " x" .. amount .. " acquired", {
+        code = "purchase_complete",
+        cost = cost,
+        quantity = amount,
+        balance = account.data,
+    }
 end
 
 function economy.buyUpgrade(account, upgradeId)
     if upgradeId == "click" then
         local cost = economy.clickUpgradeCost(account)
         if account.data < cost then
-            return false, "Not enough data"
+            return false, "Not enough data", notEnoughData(account, cost)
         end
         account.data = account.data - cost
         account.clickLevel = account.clickLevel + 1
-        return true, "Click payload upgraded"
+        return true, "Click payload upgraded", {
+            code = "purchase_complete",
+            cost = cost,
+            balance = account.data,
+        }
     elseif upgradeId == "overclock" then
         local cost = economy.overclockCost(account)
         if account.data < cost then
-            return false, "Not enough data"
+            return false, "Not enough data", notEnoughData(account, cost)
         end
         account.data = account.data - cost
         account.overclockLevel = account.overclockLevel + 1
-        return true, "Core network overclocked"
+        return true, "Core network overclocked", {
+            code = "purchase_complete",
+            cost = cost,
+            balance = account.data,
+        }
     end
-    return false, "Unknown upgrade"
+    return false, "Unknown upgrade", { code = "unknown_upgrade" }
 end
 
 function economy.snapshot(account)
     local cores = {}
     for _, core in ipairs(economy.CORE_TIERS) do
+        local cost10, cost10Amount = economy.coreBulkCost(account, core.id, 10)
+        local maxAmount, maxCost = economy.maxAffordableCore(account, core.id)
         cores[#cores + 1] = {
             id = core.id,
             name = core.name,
             owned = account.cores[core.id] or 0,
             rate = core.rate,
             cost = economy.coreCost(account, core.id),
+            cost10 = cost10,
+            cost10Amount = cost10Amount,
+            maxAmount = maxAmount,
+            maxCost = maxCost,
             unlock = core.unlock,
             unlocked = account.lifetimeData >= core.unlock,
             color = core.color,

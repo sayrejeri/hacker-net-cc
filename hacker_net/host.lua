@@ -1,4 +1,5 @@
 local common = dofile("/hacker_net/lib/common.lua")
+local display = dofile("/hacker_net/lib/display.lua")
 local economy = dofile("/hacker_net/game/economy.lua")
 local storage = dofile("/hacker_net/lib/storage.lua")
 local updater = dofile("/hacker_net/lib/updater.lua")
@@ -17,14 +18,55 @@ if #modemNames == 0 then
     return
 end
 
+local function prepareMonitorConfig()
+    local names = display.sortMonitorNames(common.findPeripheralNames("monitor"))
+    local assignments, primary = display.resolveAssignments(config, names, "host", "status")
+    local changed = false
+    if (tonumber(config.displayConfigVersion) or 0) < 3 then
+        config.primaryMonitor = display.choosePrimary(names, nil)
+        assignments, primary = display.resolveAssignments(config, names, "host", "status")
+        config.displayConfigVersion = 3
+        for _, name in ipairs(names) do
+            config.monitors[name] = assignments[name]
+            config.monitorScale[name] = "auto"
+        end
+        changed = true
+    end
+    if not config.primaryMonitor and primary then
+        config.primaryMonitor = primary
+        changed = true
+    end
+    for _, name in ipairs(names) do
+        if config.monitors[name] == nil then
+            config.monitors[name] = assignments[name]
+            changed = true
+        end
+        if config.monitorScale[name] == nil then
+            config.monitorScale[name] = "auto"
+            changed = true
+        end
+    end
+    if changed then
+        common.saveConfig(config)
+    end
+    return assignments, names
+end
+
+local initialAssignments, initialMonitorNames = prepareMonitorConfig()
+local loadingMonitors = {}
+for _, name in ipairs(initialMonitorNames) do
+    local role = initialAssignments[name]
+    if role ~= "off" and peripheral.getType(name) == "monitor" then
+        local monitor = peripheral.wrap(name)
+        display.applyMonitorScale(monitor, config.monitorScale[name] or "auto", role)
+        loadingMonitors[#loadingMonitors + 1] = monitor
+    end
+end
+
 local function showLoading(stage, percent)
     local targets = { term.current() }
-    for name, role in pairs(config.monitors or {}) do
-        if role ~= "off" and peripheral.getType(name) == "monitor" then
-            local monitor = peripheral.wrap(name)
-            pcall(monitor.setTextScale, (config.monitorScale or {})[name] or 0.5)
-            targets[#targets + 1] = monitor
-        end
+    for _, monitor in ipairs(loadingMonitors) do
+        targets[#targets + 1] = monitor
     end
     for _, target in ipairs(targets) do
         local previous = term.redirect(target)
@@ -104,6 +146,8 @@ local sessionTokens = {}
 local pendingClicks = {}
 local rateLimits = {}
 local hitboxes = {}
+local monitorRuntime = {}
+local displayMonitors = {}
 local startedAt = os.clock()
 local sessionId = tostring(os.getComputerID()) .. ":" .. tostring(common.now())
 local running = true
@@ -166,7 +210,7 @@ local function sendPacket(recipient, kind, payload, requestId)
     return rednet.send(recipient, common.packet(kind, payload, requestId, sessionTokens[recipient]), common.PROTOCOL)
 end
 
-local function sendSnapshot(recipient, requestId, notice)
+local function sendSnapshot(recipient, requestId, notice, details, confirmedRequestIds)
     local account = state.accounts[tostring(recipient)]
     if not account then
         return sendPacket(recipient, "error", {
@@ -179,13 +223,16 @@ local function sendSnapshot(recipient, requestId, notice)
         leaderboard = economy.leaderboard(state.accounts, 10),
         server = makeServerSnapshot(),
         notice = notice,
+        details = details,
+        confirmedRequestIds = confirmedRequestIds,
         sessionToken = sessionTokens[recipient],
     }, requestId)
 end
 
-local function sendError(recipient, requestId, message)
+local function sendError(recipient, requestId, message, details)
     return sendPacket(recipient, "error", {
         message = message,
+        details = details,
         server = makeServerSnapshot(),
     }, requestId)
 end
@@ -239,9 +286,9 @@ local function mutate(recipient, requestId, mutation)
     end
 
     local before = common.deepCopy(state)
-    local ok, notice = mutation(account)
+    local ok, notice, details = mutation(account)
     if not ok then
-        sendError(recipient, requestId, notice or "Request rejected")
+        sendError(recipient, requestId, notice or "Request rejected", details)
         return
     end
     rememberRequest(account, requestId)
@@ -256,7 +303,7 @@ local function mutate(recipient, requestId, mutation)
     end
 
     statusMessage = notice or "Transaction saved"
-    sendSnapshot(recipient, requestId, notice)
+    sendSnapshot(recipient, requestId, notice, details)
 end
 
 local function clickAllowed(senderId)
@@ -351,9 +398,10 @@ local function handleMessage(senderId, message, protocol)
     end
 end
 
-local function broadcastSnapshots(notice)
+local function broadcastSnapshots(notice, skipped)
     for clientId in pairs(activeClients) do
-        if os.clock() - activeClients[clientId].lastSeen <= 8 then
+        if not (skipped and skipped[clientId])
+            and os.clock() - activeClients[clientId].lastSeen <= 8 then
             sendSnapshot(clientId, nil, notice)
         end
     end
@@ -401,12 +449,18 @@ local function productionTick()
         return
     end
     statusMessage = "Core tick saved +" .. common.formatNumber(generated)
+    local directlyNotified = {}
     for senderId, entry in pairs(clickNotices) do
-        for _, requestId in ipairs(entry.requests) do
-            sendSnapshot(senderId, requestId, "+" .. common.formatNumber(entry.gained) .. " batched data")
-        end
+        sendSnapshot(
+            senderId,
+            entry.requests[#entry.requests],
+            "+" .. common.formatNumber(entry.gained) .. " batched data",
+            nil,
+            entry.requests
+        )
+        directlyNotified[senderId] = true
     end
-    broadcastSnapshots()
+    broadcastSnapshots(nil, directlyNotified)
 end
 
 local function colorByName(name, fallback)
@@ -425,12 +479,17 @@ local function setHitbox(display, key, x1, y1, x2, y2)
 end
 
 local function button(target, display, key, x1, y1, x2, y2, label, background)
+    local screenWidth, screenHeight = target.getSize()
+    x1 = common.clamp(math.floor(x1), 1, screenWidth)
+    x2 = common.clamp(math.floor(x2), x1, screenWidth)
+    y1 = common.clamp(math.floor(y1), 1, screenHeight)
+    y2 = common.clamp(math.floor(y2), y1, screenHeight)
     paintutils.drawFilledBox(x1, y1, x2, y2, background)
     target.setTextColor(colors.black)
     target.setBackgroundColor(background)
     local width = x2 - x1 + 1
     local text = tostring(label):sub(1, width)
-    target.setCursorPos(x1 + math.max(0, math.floor((width - #text) / 2)), math.floor((y1 + y2) / 2))
+    target.setCursorPos(x1 + math.max(0, math.floor((width - #text) / 2)), common.buttonTextRow(y1, y2))
     target.write(text)
     setHitbox(display, key, x1, y1, x2, y2)
 end
@@ -441,61 +500,69 @@ local function baseScreen(target, title)
     target.setTextColor(colors.white)
     target.clear()
     paintutils.drawFilledBox(1, 1, width, 1, colors.blue)
+    local stateText = state.paused and "PAUSED" or "ONLINE"
+    local stateColor = state.paused and colors.orange or colors.lime
+    target.setCursorPos(2, 1)
     target.setBackgroundColor(colors.blue)
     target.setTextColor(colors.cyan)
-    target.setCursorPos(2, 1)
-    target.write(("HACKER NET // " .. title):sub(1, width - 2))
-    target.setBackgroundColor(colors.black)
-    for y = 3, height - 1, 4 do
+    target.write(("HACKER NET // " .. title):sub(1, math.max(1, width - #stateText - 4)))
+    target.setCursorPos(math.max(2, width - #stateText), 1)
+    target.setTextColor(stateColor)
+    target.write(stateText)
+    if height >= 3 then
+        target.setCursorPos(2, 2)
+        target.setBackgroundColor(colors.black)
+        target.setTextColor(colors.lightGray)
+        target.write(("HOST #" .. os.getComputerID() .. "  //  " .. hostname):sub(1, math.max(1, width - 2)))
+        target.setCursorPos(1, 3)
         target.setTextColor(colors.gray)
-        target.setCursorPos(1, y)
-        target.write(string.rep(".", width))
+        target.write(string.rep("-", width))
     end
-    return width, height
+    return width, height, math.min(height, 4), height
 end
 
 local function drawHost(target, display)
-    local width, height = baseScreen(target, "HOST CONTROL")
-    if width < 30 or height < 13 then
-        target.setCursorPos(2, 3)
-        target.setTextColor(colors.red)
-        target.write("Screen is too small")
-        return
-    end
+    local width, height, top, bottom = baseScreen(target, "HOST CONTROL")
+    local buttonTop = math.max(top, bottom - 2)
 
     target.setBackgroundColor(colors.black)
     target.setTextColor(state.paused and colors.orange or colors.lime)
-    target.setCursorPos(2, 3)
+    target.setCursorPos(2, top)
     target.write(state.paused and "NETWORK PAUSED" or "NETWORK ONLINE")
     target.setTextColor(colors.lightGray)
-    target.setCursorPos(2, 5)
-    target.write("Host ID: " .. os.getComputerID() .. "  Session: " .. sessionId:sub(-8))
-    target.setCursorPos(2, 6)
-    target.write("Players: " .. accountCount() .. "  Active: " .. activeClientCount())
-    target.setCursorPos(2, 7)
-    target.write("Saves: " .. (state.saveCounter or 0) .. "  Backup disks: " .. #storage.backupMounts())
-    target.setCursorPos(2, 8)
-    target.write("Generated: " .. common.formatNumber(state.totalGenerated))
-    target.setCursorPos(2, 10)
-    target.setTextColor(colors.cyan)
-    target.write(statusMessage:sub(1, width - 3))
+    if top + 2 < buttonTop then
+        target.setCursorPos(2, top + 2)
+        target.write("Players: " .. accountCount() .. "  Active: " .. activeClientCount())
+    end
+    if top + 3 < buttonTop then
+        target.setCursorPos(2, top + 3)
+        target.write("Saves: " .. (state.saveCounter or 0) .. "  Backup disks: " .. #storage.backupMounts())
+    end
+    if top + 4 < buttonTop then
+        target.setCursorPos(2, top + 4)
+        target.write("Generated: " .. common.formatNumber(state.totalGenerated))
+    end
+    if buttonTop - 1 > top then
+        target.setCursorPos(2, buttonTop - 1)
+        target.setTextColor(colors.cyan)
+        target.write(statusMessage:sub(1, width - 3))
+    end
 
-    local bottom = height - 2
     local gap = 1
     local available = width - 2 - (gap * 2)
     local each = math.floor(available / 3)
-    button(target, display, "pause", 2, bottom, 1 + each, bottom + 1, state.paused and "RESUME" or "PAUSE", state.paused and colors.lime or colors.orange)
-    button(target, display, "save", 2 + each + gap, bottom, 1 + each * 2 + gap, bottom + 1, "SAVE", colors.lightBlue)
-    button(target, display, "update", 2 + each * 2 + gap * 2, bottom, width - 1, bottom + 1, "UPDATE", colors.cyan)
+    button(target, display, "pause", 2, buttonTop, 1 + each, bottom, state.paused and "RESUME" or "PAUSE", state.paused and colors.lime or colors.orange)
+    button(target, display, "save", 2 + each + gap, buttonTop, 1 + each * 2 + gap, bottom, "SAVE", colors.lightBlue)
+    button(target, display, "update", 2 + each * 2 + gap * 2, buttonTop, width - 1, bottom, "UPDATE", colors.cyan)
 end
 
 local function drawLeaderboard(target)
-    local width, height = baseScreen(target, "GLOBAL RANK")
-    local board = economy.leaderboard(state.accounts, math.max(1, height - 4))
+    local width, height, top, bottom = baseScreen(target, "GLOBAL RANK")
+    local board = economy.leaderboard(state.accounts, math.max(1, bottom - top + 1))
     target.setBackgroundColor(colors.black)
     for index, row in ipairs(board) do
-        local y = 2 + index
-        if y < height then
+        local y = top + index - 1
+        if y <= bottom then
             target.setCursorPos(2, y)
             target.setTextColor(index == 1 and colors.yellow or colors.cyan)
             local left = index .. ". " .. row.name
@@ -509,7 +576,7 @@ local function drawLeaderboard(target)
 end
 
 local function drawStatus(target)
-    local width, height = baseScreen(target, "NETWORK STATUS")
+    local width, height, top, bottom = baseScreen(target, "NETWORK STATUS")
     local lines = {
         "STATE     " .. (state.paused and "PAUSED" or "ONLINE"),
         "HOST ID   " .. os.getComputerID(),
@@ -520,8 +587,9 @@ local function drawStatus(target)
         "VERSION   " .. version.version,
     }
     for index, line in ipairs(lines) do
-        if index + 2 < height then
-            target.setCursorPos(2, index + 2)
+        local y = top + index - 1
+        if y <= bottom then
+            target.setCursorPos(2, y)
             target.setBackgroundColor(colors.black)
             target.setTextColor(index == 1 and (state.paused and colors.orange or colors.lime) or colors.lightGray)
             target.write(line:sub(1, width - 2))
@@ -546,15 +614,80 @@ local function renderOn(target, name, role)
     end
 end
 
+local function refreshDisplayMonitors(forceName)
+    local names = display.sortMonitorNames(common.findPeripheralNames("monitor"))
+    local assignments, primary = display.resolveAssignments(config, names, "host", "status")
+    local configChanged = false
+    if not config.primaryMonitor and primary then
+        config.primaryMonitor = primary
+        configChanged = true
+    end
+    for _, name in ipairs(names) do
+        if config.monitors[name] == nil then
+            config.monitors[name] = assignments[name]
+            configChanged = true
+        end
+        if config.monitorScale[name] == nil then
+            config.monitorScale[name] = "auto"
+            configChanged = true
+        end
+    end
+    if configChanged then
+        common.saveConfig(config)
+    end
+
+    local refreshed = {}
+    local present = {}
+    for _, name in ipairs(names) do
+        present[name] = true
+        local role = assignments[name]
+        if role ~= "off" and peripheral.getType(name) == "monitor" then
+            local monitor = peripheral.wrap(name)
+            if monitor then
+                local runtime = monitorRuntime[name]
+                local desiredSetting = display.normalizeScale(config.monitorScale[name])
+                local needsFit = forceName == name or runtime == nil or runtime.setting ~= desiredSetting or runtime.role ~= role
+                if not needsFit and type(monitor.getTextScale) == "function" then
+                    local gotScale, currentScale = pcall(monitor.getTextScale)
+                    needsFit = not gotScale or tonumber(currentScale) ~= runtime.scale
+                end
+                if needsFit then
+                    local scale, width, height, scaleError = display.applyMonitorScale(monitor, desiredSetting, role)
+                    if scale then
+                        runtime = {
+                            scale = scale,
+                            width = width,
+                            height = height,
+                            setting = desiredSetting,
+                            role = role,
+                        }
+                        monitorRuntime[name] = runtime
+                    else
+                        statusMessage = "Could not size " .. name .. ": " .. tostring(scaleError)
+                    end
+                end
+                refreshed[name] = {
+                    target = monitor,
+                    role = role,
+                }
+            else
+                statusMessage = "Monitor " .. name .. " detached while refreshing"
+            end
+        end
+    end
+    for name in pairs(monitorRuntime) do
+        if not present[name] then
+            monitorRuntime[name] = nil
+        end
+    end
+    displayMonitors = refreshed
+end
+
 local function renderAll()
     hitboxes = {}
     renderOn(nativeTerm, "__terminal", "host")
-    for name, role in pairs(config.monitors or {}) do
-        if role ~= "off" and peripheral.getType(name) == "monitor" then
-            local monitor = peripheral.wrap(name)
-            pcall(monitor.setTextScale, (config.monitorScale or {})[name] or 0.5)
-            renderOn(monitor, name, role)
-        end
+    for name, entry in pairs(displayMonitors) do
+        renderOn(entry.target, name, entry.role)
     end
 end
 
@@ -616,6 +749,7 @@ end
 local tickTimer = os.startTimer(tonumber(config.tickSeconds) or 1)
 local renderTimer = os.startTimer(0.5)
 local backupTimer = os.startTimer(tonumber(config.backupInterval) or 20)
+refreshDisplayMonitors()
 renderAll()
 
 while running do
@@ -653,7 +787,26 @@ while running do
         end
     elseif event[1] == "terminate" then
         running = false
-    elseif event[1] == "peripheral" or event[1] == "peripheral_detach" or event[1] == "monitor_resize" then
+    elseif event[1] == "peripheral" or event[1] == "peripheral_detach" then
+        monitorRuntime[event[2]] = nil
+        refreshDisplayMonitors(event[1] == "peripheral" and event[2] or nil)
+        renderAll()
+    elseif event[1] == "monitor_resize" then
+        local name = event[2]
+        local runtime = monitorRuntime[name]
+        local monitor = peripheral.getType(name) == "monitor" and peripheral.wrap(name) or nil
+        local width, height
+        if monitor then
+            local gotSize
+            gotSize, width, height = pcall(monitor.getSize)
+            if not gotSize then
+                width, height = nil, nil
+            end
+        end
+        if not runtime or width ~= runtime.width or height ~= runtime.height then
+            monitorRuntime[name] = nil
+            refreshDisplayMonitors(name)
+        end
         renderAll()
     end
 end

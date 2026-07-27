@@ -1,4 +1,5 @@
 local common = dofile("/hacker_net/lib/common.lua")
+local display = dofile("/hacker_net/lib/display.lua")
 local storage = dofile("/hacker_net/lib/storage.lua")
 
 local arguments = { ... }
@@ -44,10 +45,48 @@ local function choose(prompt, choices, default)
     end
 end
 
-local function configureMonitors(config, roles)
-    config.monitors = {}
-    config.monitorScale = config.monitorScale or {}
-    local names = common.findPeripheralNames("monitor")
+local function choiceIndex(choices, selected, fallback)
+    for index, value in ipairs(choices) do
+        if value == selected then
+            return index
+        end
+    end
+    return fallback or 1
+end
+
+local function chooseMonitor(prompt, names, defaultName)
+    print(prompt)
+    for index, name in ipairs(names) do
+        print(("  %d) %s"):format(index, display.monitorLabel(name)))
+    end
+    local defaultIndex = choiceIndex(names, defaultName, 1)
+    while true do
+        local answer = tonumber(ask("Choice", defaultIndex))
+        if answer and names[answer] then
+            return names[answer]
+        end
+        printError("Choose a monitor number from the list.")
+    end
+end
+
+local function configureScale(config, name, previousScales, migrateToAuto)
+    local previous = display.normalizeScale(previousScales[name])
+    local automaticDefault = migrateToAuto or previous == "auto"
+    if yesNo("Automatically size the UI on " .. name, automaticDefault) then
+        config.monitorScale[name] = "auto"
+        return
+    end
+    local default = type(previous) == "number" and previous or 0.5
+    config.monitorScale[name] = display.normalizeScale(ask("Manual text scale for " .. name .. " (0.5-5)", default))
+end
+
+local function configureMonitors(config, primaryRole, extraRoles, defaultExtraRole)
+    local previousRoles = type(config.monitors) == "table" and common.deepCopy(config.monitors) or {}
+    local previousScales = type(config.monitorScale) == "table" and common.deepCopy(config.monitorScale) or {}
+    local migrateToAuto = (tonumber(config.displayConfigVersion) or 0) < 3
+    config.monitors = previousRoles
+    config.monitorScale = previousScales
+    local names = display.sortMonitorNames(common.findPeripheralNames("monitor"))
     if #names == 0 then
         print("No monitors detected. You can rerun configuration after attaching them.")
         return
@@ -55,11 +94,47 @@ local function configureMonitors(config, roles)
 
     print("")
     print("Detected " .. #names .. " monitor(s).")
-    for index, name in ipairs(names) do
-        local defaultRole = index == 1 and roles[1] or roles[math.min(2, #roles)]
-        config.monitors[name] = choose("Role for " .. name .. ":", roles, 1)
-        config.monitorScale[name] = tonumber(ask("Text scale for " .. name, config.monitorScale[name] or 0.5)) or 0.5
+    local preferred = migrateToAuto and nil or config.primaryMonitor
+    if not preferred and not migrateToAuto then
+        for _, name in ipairs(names) do
+            if previousRoles[name] == primaryRole then
+                preferred = name
+                break
+            end
+        end
     end
+    local automaticPrimary = display.choosePrimary(names, preferred)
+    local primary
+    if #names == 1 then
+        primary = names[1]
+        print(display.monitorLabel(primary) .. " automatically assigned as " .. primaryRole .. ".")
+    else
+        primary = chooseMonitor(
+            "Choose the main interactive monitor (a touching monitor is selected automatically):",
+            names,
+            automaticPrimary
+        )
+    end
+
+    config.primaryMonitor = primary
+    for _, name in ipairs(names) do
+        if name == primary then
+            config.monitors[name] = primaryRole
+        else
+            local previousRole = previousRoles[name]
+            if previousRole == primaryRole then
+                previousRole = nil
+            end
+            local defaultRole = previousRole or defaultExtraRole
+            config.monitors[name] = choose(
+                "Role for " .. display.monitorLabel(name) .. ":",
+                extraRoles,
+                choiceIndex(extraRoles, defaultRole, 1)
+            )
+        end
+        configureScale(config, name, previousScales, migrateToAuto)
+    end
+    config.displayConfigVersion = 3
 end
 
 term.setBackgroundColor(colors.black)
@@ -76,12 +151,14 @@ if role ~= "host" and role ~= "client" then
     return false
 end
 
-local config = {
-    role = role,
-    hostname = common.sanitizeName(ask("Host network name", existing.hostname or common.DEFAULT_HOSTNAME), common.DEFAULT_HOSTNAME):lower():gsub(" ", "-"),
-    monitors = {},
-    monitorScale = existing.monitorScale or {},
-}
+local config = common.deepCopy(existing)
+config.role = role
+config.hostname = common.sanitizeName(
+    ask("Host network name", existing.hostname or common.DEFAULT_HOSTNAME),
+    common.DEFAULT_HOSTNAME
+):lower():gsub(" ", "-")
+config.monitors = type(existing.monitors) == "table" and common.deepCopy(existing.monitors) or {}
+config.monitorScale = type(existing.monitorScale) == "table" and common.deepCopy(existing.monitorScale) or {}
 
 if role == "host" then
     config.hostSecret = existing.hostSecret or common.randomToken(32)
@@ -89,7 +166,7 @@ if role == "host" then
     config.maxClicksPerSecond = tonumber(ask("Maximum clicks per second per client", existing.maxClicksPerSecond or 15)) or 15
     config.tickSeconds = 1
     config.requireBackupDisk = yesNo("Require a HACKER_NET_BACKUP floppy before starting", existing.requireBackupDisk or false)
-    configureMonitors(config, { "host", "leaderboard", "status", "off" })
+    configureMonitors(config, "host", { "leaderboard", "status", "mirror", "off" }, "status")
 
     if yesNo("Label every inserted blank floppy HACKER_NET_BACKUP now", true) then
         local labeled = storage.labelBlankFloppies()
@@ -105,7 +182,12 @@ else
     local mirrorDefault = existing.terminalMirrorConfigured == true and existing.useTerminal == true
     config.useTerminal = yesNo("Mirror game UI here when a monitor is active", mirrorDefault)
     config.terminalMirrorConfigured = true
-    configureMonitors(config, { "main", "cores", "leaderboard", "stats", "status", "mirror", "off" })
+    configureMonitors(
+        config,
+        "main",
+        { "mirror", "cores", "leaderboard", "stats", "status", "off" },
+        "status"
+    )
     os.setComputerLabel("Hacker Net - " .. config.playerName)
 end
 

@@ -57,4 +57,21 @@ if bulk.cores.script <= beforeMax then
     error("buy max did not purchase cores")
 end
 
+local poor = economy.newAccount("HN-000010", "Poor", 0, 10)
+local rejected, rejectionMessage, rejectionDetails = economy.buyCore(poor, "script", 1)
+equal(rejected, false, "reject unaffordable core")
+equal(rejectionMessage, "Not enough data", "unaffordable message")
+equal(rejectionDetails.code, "not_enough_data", "unaffordable code")
+equal(rejectionDetails.need, 25, "unaffordable required amount")
+equal(rejectionDetails.balance, 0, "unaffordable balance")
+equal(rejectionDetails.short, 25, "unaffordable shortfall")
+
+local snapshot = economy.snapshot(poor)
+equal(snapshot.cores[1].cost, 25, "snapshot next cost")
+if snapshot.cores[1].cost10 <= snapshot.cores[1].cost then
+    error("snapshot buy-ten quote is not cumulative")
+end
+equal(snapshot.cores[1].maxAmount, 0, "snapshot max quantity without data")
+equal(snapshot.cores[1].maxCost, 0, "snapshot max cost without data")
+
 print("economy_spec.lua: all tests passed")

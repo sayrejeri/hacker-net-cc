@@ -4,6 +4,21 @@ Hacker Net is a server-wide clicker game for CC:Tweaked in All The Mods 10. One 
 
 The visual direction is inspired by neon terminal and light-cycle interfaces such as LDDestroier's TRON program, while Hacker Net's code, economy, screens, and host-authoritative clicker mechanics are original.
 
+## v0.3.0 display overhaul
+
+- Redesigned the client, shop, upgrade, profile, leaderboard, network, and host screens
+- Added the current Data balance to shop and upgrade screens
+- Added green affordable, red unaffordable, and gray locked/offline purchase controls
+- Added full-width timed purchase success and error banners that routine syncing cannot replace
+- Added exact Buy 1, Buy 10, and Buy Max affordability quotes
+- Made a single connected monitor automatically become the main interactive display
+- Made an adjacent/touching monitor the automatic main-screen choice when several monitors are detected
+- Preserved manual primary-monitor and per-monitor role selections
+- Added automatic per-monitor text fitting with a manual scale override
+- Added live monitor attach, detach, and resize recovery
+- Reduced batched click confirmations to one full snapshot per player per host tick
+- Changed connected-client heartbeats to sync without constantly rotating the secure session
+
 ## v0.2.3 hotfix
 
 - Fixed the host and client Update buttons failing when the updater library could not access the shell API
@@ -138,9 +153,9 @@ The host screen also provides touch buttons for pause, save, and update.
 3. Install Hacker Net as `client`.
 4. Enter a display name.
 5. Enter the host's network name.
-6. Assign each detected monitor a role and text scale.
+6. Confirm the main monitor and assign any extra monitor roles. Automatic sizing is enabled by default.
 
-The first monitor defaults to `main`. Extra monitors can continuously show cores, the leaderboard, personal stats, or network status. While a monitor is active, the computer shows a compact connection/status screen unless terminal mirroring is deliberately enabled. If every monitor is disconnected or turned off, the computer automatically becomes the game screen. Rerun `/hacker_net/configure.lua client` or press `M` to change the layout later.
+With one connected monitor, Hacker Net automatically uses it as `main`. With several monitors, an adjacent monitor named for a computer side such as `left` or `top` is preferred; otherwise the saved primary monitor or first wired monitor is used. Extra monitors can continuously show cores, the leaderboard, personal stats, network status, or a mirror of the interactive UI. Hacker Net fits text to each display automatically unless a manual scale is selected. While a monitor is active, the computer shows a compact connection/status screen unless terminal mirroring is deliberately enabled. If every monitor is disconnected or turned off, the computer automatically becomes the game screen. Rerun `/hacker_net/configure.lua client` or press `M` to change the layout later.
 
 ### Client controls
 
@@ -172,4 +187,4 @@ Hacker Net validates all prices, earnings, and mutations on the host and rate-li
 
 ## Project status
 
-v0.2 is the security and reliability foundation release. The full touchscreen admin editor and player-facing one-time transfer codes are reserved for v0.3.
+v0.3 is the responsive UI and multi-monitor release. The full touchscreen admin editor and player-facing one-time transfer tools remain planned for a later gameplay release.

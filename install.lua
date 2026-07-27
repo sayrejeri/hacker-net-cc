@@ -29,6 +29,7 @@ local ROLLBACK = ROOT .. "/.rollback"
 local FILES = {
     "hacker_net/version.lua",
     "hacker_net/lib/common.lua",
+    "hacker_net/lib/display.lua",
     "hacker_net/lib/storage.lua",
     "hacker_net/lib/updater.lua",
     "hacker_net/game/economy.lua",
