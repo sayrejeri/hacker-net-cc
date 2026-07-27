@@ -1,5 +1,6 @@
 local common = dofile("/hacker_net/lib/common.lua")
 local displayUtil = dofile("/hacker_net/lib/display.lua")
+local security = dofile("/hacker_net/lib/security.lua")
 local updater = dofile("/hacker_net/lib/updater.lua")
 local version = dofile("/hacker_net/version.lua")
 
@@ -18,6 +19,7 @@ end
 
 local nativeTerm = term.current()
 local serverId = tonumber(config.hostId)
+local replacementCandidate
 local sessionToken
 local account
 local leaderboard = {}
@@ -41,6 +43,9 @@ local buyAmount = 1
 local upgradeCategory = "active"
 local upgradePage = 1
 local startupStage = "OPENING MODEMS"
+local accessState = "connecting"
+local transferCode
+local transferExpiresAt
 
 local PAGE_ORDER = { "main", "cores", "power", "rank", "net" }
 local PAGE_LABELS = {
@@ -102,16 +107,18 @@ local function discoverHost()
     local found = rednet.lookup(common.PROTOCOL, config.hostname or common.DEFAULT_HOSTNAME)
     if type(found) == "number" then
         if config.hostPinned and config.hostId and found ~= config.hostId then
+            if config.clientSecret and config.accountId and config.hostFingerprint then
+                replacementCandidate = found
+                serverId = found
+                setNotice("Verifying replacement host #" .. tostring(found) .. "...", colors.orange)
+                return true
+            end
             serverId = config.hostId
             setNotice("Different host rejected; pinned to #" .. tostring(config.hostId), colors.red)
-            return true
+            return false
         end
         serverId = found
-        if config.hostId ~= found then
-            config.hostId = found
-        end
-        config.hostPinned = true
-        common.saveConfig(config)
+        replacementCandidate = nil
         return true
     end
     serverId = nil
@@ -152,15 +159,31 @@ local function hello()
     if not serverId and not discoverHost() then
         return
     end
+    local nonce = common.randomToken(16)
+    local proof
+    if config.clientSecret and config.accountId then
+        proof = security.clientProof(config.clientSecret, nonce, os.getComputerID(), config.accountId)
+    end
     send("hello", {
         displayName = config.playerName,
         clientVersion = version.version,
+        accountId = config.accountId,
+        authNonce = nonce,
+        authProof = proof,
+        accessCode = config.accessCode,
     }, true)
 end
 
 local function heartbeat()
     if connected and sessionToken then
         send("sync", { clientVersion = version.version })
+    elseif accessState == "banned"
+        or accessState == "suspended"
+        or accessState == "denied"
+        or accessState == "revoked"
+        or accessState == "auth_failed"
+        or accessState == "code_error" then
+        return
     else
         hello()
     end
@@ -195,15 +218,6 @@ local function handleMessage(senderId, message, protocol)
     end
 
     serverId = senderId
-    if config.hostId ~= senderId then
-        if config.hostPinned and config.hostId then
-            return
-        end
-        config.hostId = senderId
-        config.hostPinned = true
-        common.saveConfig(config)
-    end
-    connected = true
     lastHostSeen = os.clock()
     local request = clearPending(message.requestId)
     local confirmedRequestIds = type(message.payload.confirmedRequestIds) == "table"
@@ -215,13 +229,89 @@ local function handleMessage(senderId, message, protocol)
     end
 
     if message.kind == "snapshot" then
+        local payload = message.payload
+        if (request and request.kind == "hello") or payload.authProof or payload.clientSecret then
+            local incomingAccount = payload.account
+            local accountId = incomingAccount and incomingAccount.id or config.accountId
+            local nonce = payload.authNonce
+                or (request and request.payload and request.payload.authNonce)
+                or ""
+            local clientSecret = config.clientSecret or payload.clientSecret
+            local fingerprint = payload.hostFingerprint
+                or (payload.server and payload.server.hostFingerprint)
+            if not incomingAccount or not accountId or not clientSecret or not fingerprint then
+                connected = false
+                accessState = "auth_failed"
+                setNotice("Host authentication response was incomplete", colors.red)
+                return
+            end
+            if config.hostFingerprint and config.hostFingerprint ~= fingerprint then
+                connected = false
+                accessState = "auth_failed"
+                serverId = tonumber(config.hostId)
+                replacementCandidate = nil
+                showBanner("HOST REJECTED", "SAVED HTP FINGERPRINT DID NOT MATCH", colors.red, 6)
+                return
+            end
+            local expectedProof = security.hostProof(
+                clientSecret,
+                nonce,
+                senderId,
+                accountId,
+                fingerprint
+            )
+            if tostring(payload.authProof or "") ~= expectedProof then
+                connected = false
+                accessState = "auth_failed"
+                serverId = tonumber(config.hostId)
+                replacementCandidate = nil
+                showBanner("HOST REJECTED", "TERMINAL AUTHENTICATION PROOF FAILED", colors.red, 6)
+                return
+            end
+
+            local replacedHost = config.hostId and tonumber(config.hostId) ~= senderId
+            config.hostId = senderId
+            config.hostPinned = true
+            config.hostFingerprint = fingerprint
+            config.accountId = accountId
+            config.clientSecret = clientSecret
+            config.accessCode = nil
+            local configSaved, configSaveError = common.saveConfig(config)
+            if not configSaved then
+                setNotice("Connected, but could not save terminal credentials: " .. tostring(configSaveError), colors.red)
+            elseif replacedHost then
+                showBanner(
+                    "TRUSTED HOST REPLACED",
+                    "VERIFIED " .. fingerprint .. "  |  NOW HOST #" .. tostring(senderId),
+                    colors.lime,
+                    5
+                )
+            end
+            replacementCandidate = nil
+        elseif config.hostId and tonumber(config.hostId) ~= senderId then
+            return
+        end
+
+        connected = true
+        accessState = "active"
         sessionToken = message.payload.sessionToken or sessionToken
         startupStage = "NETWORK READY"
         account = message.payload.account or account
         leaderboard = message.payload.leaderboard or leaderboard
         server = message.payload.server or server
         if message.payload.notice then
-            if request and (request.kind == "buy_core" or request.kind == "buy_upgrade") then
+            if request and request.kind == "create_transfer"
+                and message.payload.details
+                and message.payload.details.transferCode then
+                transferCode = message.payload.details.transferCode
+                transferExpiresAt = message.payload.details.expiresAt
+                showBanner(
+                    "TRANSFER CODE",
+                    transferCode .. "  |  EXPIRES IN 10 MINUTES",
+                    colors.yellow,
+                    10
+                )
+            elseif request and (request.kind == "buy_core" or request.kind == "buy_upgrade") then
                 local details = message.payload.details or {}
                 local detail = message.payload.notice
                 if details.balance ~= nil then
@@ -242,6 +332,14 @@ local function handleMessage(senderId, message, protocol)
         server = message.payload.server or server
         local errorMessage = message.payload.message or "Host rejected the request"
         local details = message.payload.details or {}
+        if not config.hostPinned and not replacementCandidate then
+            config.hostId = senderId
+            config.hostPinned = true
+            if server.hostFingerprint then
+                config.hostFingerprint = server.hostFingerprint
+            end
+            common.saveConfig(config)
+        end
         if details.code == "not_enough_data" then
             showBanner(
                 "NOT ENOUGH DATA",
@@ -267,13 +365,64 @@ local function handleMessage(senderId, message, protocol)
             )
         elseif details.code == "upgrade_maxed" then
             showBanner("MAX LEVEL", "THIS UPGRADE IS ALREADY COMPLETE", colors.gray, 3.5)
+        elseif details.code == "join_pending" then
+            connected = false
+            accessState = "pending"
+            showBanner(
+                "WAITING FOR HOST APPROVAL",
+                "COMPUTER #" .. tostring(os.getComputerID()) .. " IS IN THE SECURITY QUEUE",
+                colors.orange,
+                5
+            )
+        elseif details.code == "join_denied" then
+            connected = false
+            accessState = "denied"
+            showBanner("ACCESS DENIED", tostring(details.reason or "THE HOST DENIED THIS TERMINAL"), colors.red, 8)
+        elseif details.code == "account_suspended" then
+            connected = false
+            accessState = "suspended"
+            showBanner("ACCOUNT SUSPENDED", tostring(details.reason or "CONTACT THE HOST"), colors.orange, 8)
+        elseif details.code == "account_banned" then
+            connected = false
+            accessState = "banned"
+            showBanner("ACCOUNT BANNED", tostring(details.reason or "CONTACT THE HOST"), colors.red, 8)
+        elseif details.code == "terminal_revoked" then
+            connected = false
+            accessState = "revoked"
+            showBanner("COMPUTER REVOKED", "USE A TRANSFER CODE OR CONTACT THE HOST", colors.red, 8)
+        elseif details.code == "transfer_approval_required" then
+            connected = false
+            accessState = "pending"
+            showBanner("TRANSFER PENDING", "WAITING FOR HOST APPROVAL", colors.orange, 6)
+        elseif details.code == "transfer_cooldown" then
+            local remaining = math.ceil((tonumber(details.remainingMs) or 0) / 60000)
+            showBanner("TRANSFER COOLDOWN", tostring(remaining) .. " MINUTES REMAINING", colors.orange, 6)
+        elseif details.code == "transfer_invalid"
+            or details.code == "transfer_target_in_use"
+            or details.code == "invite_invalid" then
+            if request and request.kind == "hello" then
+                connected = false
+                accessState = "code_error"
+            end
+            showBanner("ACCESS CODE REJECTED", errorMessage .. "  |  PRESS M TO CHANGE IT", colors.red, 8)
+        elseif details.code == "auth_failed" then
+            connected = false
+            accessState = "auth_failed"
+            showBanner("AUTHORIZATION FAILED", "CONTACT THE HOST OR USE ACCOUNT RECOVERY", colors.red, 8)
+        elseif details.code == "client_update_required" then
+            connected = false
+            accessState = "code_error"
+            showBanner("CLIENT UPDATE REQUIRED", "PRESS U TO INSTALL v" .. tostring(details.requiredVersion or "0.5.0"), colors.orange, 8)
         elseif request and (request.kind == "buy_core" or request.kind == "buy_upgrade") then
             showBanner("PURCHASE REJECTED", errorMessage, colors.red, 4)
         else
             setNotice(errorMessage, colors.red)
         end
-        if tostring(errorMessage):find("Session expired", 1, true) then
+        if tostring(errorMessage):find("Session expired", 1, true)
+            or details.code == "session_revoked" then
+            connected = false
             sessionToken = nil
+            accessState = "connecting"
             hello()
         end
     end
@@ -352,6 +501,11 @@ end
 
 local function connectionStatus()
     if not connected then
+        if accessState == "pending" then
+            return "PENDING", colors.orange
+        elseif accessState ~= "connecting" then
+            return accessState:upper(), colors.red
+        end
         return "OFFLINE", colors.red
     elseif server.paused then
         return "PAUSED", colors.orange
@@ -476,7 +630,14 @@ end
 
 local function drawNoAccount(target, display, title)
     local width, height, top, bottom = baseScreen(target, title, false)
-    local line = serverId and "INITIALIZING NETWORK..." or "HOST OFFLINE"
+    local line = accessState == "pending" and "WAITING FOR HOST APPROVAL"
+        or accessState == "banned" and "ACCOUNT BANNED"
+        or accessState == "suspended" and "ACCOUNT SUSPENDED"
+        or accessState == "denied" and "TERMINAL DENIED"
+        or accessState == "revoked" and "COMPUTER REVOKED"
+        or accessState == "auth_failed" and "AUTHORIZATION FAILED"
+        or serverId and "INITIALIZING NETWORK..."
+        or "HOST OFFLINE"
     local middle = common.clamp(math.floor((top + bottom) / 2), top, bottom)
     writeAt(target, centeredX(width, line), middle, line, serverId and colors.orange or colors.red)
     if middle + 1 <= bottom then
@@ -928,19 +1089,26 @@ local function drawStats(target, display)
 end
 
 local function drawNetwork(target, display)
+    if transferExpiresAt and common.now() >= transferExpiresAt then
+        transferCode = nil
+        transferExpiresAt = nil
+    end
     local width, height, top, bottom = baseScreen(target, "NETWORK", account ~= nil)
-    local status = connected and (server.paused and "PAUSED" or "ONLINE") or "OFFLINE"
-    local statusColor = not connected and colors.red or server.paused and colors.orange or colors.lime
+    local status = connected and (server.paused and "PAUSED" or "ONLINE")
+        or accessState == "pending" and "PENDING"
+        or accessState:upper()
+    local statusColor = connected and (server.paused and colors.orange or colors.lime)
+        or accessState == "pending" and colors.orange or colors.red
+    local fingerprint = config.hostFingerprint or server.hostFingerprint or "UNVERIFIED"
     local lines = {
         { "STATUS", status, statusColor },
         { "ACCOUNT", account and account.id or "PENDING", colors.white },
         { "COMPUTER", "#" .. tostring(os.getComputerID()), colors.white },
         { "HOST", serverId and ("#" .. serverId) or "NOT FOUND", colors.white },
-        { "SERVER", common.NETWORK_LABEL, colors.white },
+        { "FINGERPRINT", fingerprint, colors.white },
         { "PLAYERS", tostring(server.accounts or 0), colors.white },
-        { "ACTIVE", tostring(server.activeClients or 0), colors.white },
-        { "SAVES", tostring(server.saveCounter or 0), colors.white },
-        { "BACKUP DISKS", tostring(server.backupDisks or 0), colors.white },
+        { "JOIN POLICY", server.joinApproval == false and "OPEN" or "APPROVAL / INVITE", colors.white },
+        { "MOVE CODE", transferCode or "NONE", transferCode and colors.yellow or colors.gray },
         { "VERSION", version.version, colors.white },
     }
     local buttonY = math.max(top, bottom - 2)
@@ -953,10 +1121,22 @@ local function drawNetwork(target, display)
     end
 
     local buttonBottom = bottom
-    local each = math.floor((width - 4) / 3)
+    local each = math.max(6, math.floor((width - 2) / 4))
     button(target, display, "reconnect", 2, buttonY, 1 + each, buttonBottom, "RECONNECT", colors.lightBlue, true)
-    button(target, display, "configure", 3 + each, buttonY, 2 + each * 2, buttonBottom, "MONITORS", colors.purple, true)
-    button(target, display, "update", 4 + each * 2, buttonY, width - 1, buttonBottom, "UPDATE", colors.cyan, true)
+    button(
+        target,
+        display,
+        "create_transfer",
+        2 + each,
+        buttonY,
+        1 + each * 2,
+        buttonBottom,
+        "TRANSFER",
+        colors.yellow,
+        connected and account ~= nil
+    )
+    button(target, display, "configure", 2 + each * 2, buttonY, 1 + each * 3, buttonBottom, "MONITORS", colors.purple, true)
+    button(target, display, "update", 2 + each * 3, buttonY, width - 1, buttonBottom, "UPDATE", colors.cyan, true)
     finishScreen(target, display, width, height)
 end
 
@@ -1085,8 +1265,11 @@ end
 
 local function renderTerminalStatus(monitorCount)
     local width, height = nativeTerm.getSize()
-    local status = connected and (server.paused and "PAUSED" or "ONLINE") or "OFFLINE"
-    local statusColor = not connected and colors.red or server.paused and colors.orange or colors.lime
+    local status = connected and (server.paused and "PAUSED" or "ONLINE")
+        or accessState == "pending" and "PENDING"
+        or accessState:upper()
+    local statusColor = connected and (server.paused and colors.orange or colors.lime)
+        or accessState == "pending" and colors.orange or colors.red
     local mainMonitor = config.primaryMonitor or "NONE"
 
     nativeTerm.setBackgroundColor(colors.black)
@@ -1233,6 +1416,10 @@ local function performAction(key, payload)
         if isPlayable() then
             send("buy_upgrade", { upgradeId = payload })
         end
+    elseif key == "create_transfer" then
+        if connected and account then
+            send("create_transfer", {})
+        end
     elseif key == "upgrade_category" then
         upgradeCategory = payload
         upgradePage = 1
@@ -1266,6 +1453,7 @@ local function performAction(key, payload)
         connected = false
         sessionToken = nil
         serverId = config.hostId
+        accessState = "connecting"
         hello()
     elseif key == "configure" then
         configureAfterExit = true

@@ -1,5 +1,6 @@
 local common = dofile("/hacker_net/lib/common.lua")
 local display = dofile("/hacker_net/lib/display.lua")
+local security = dofile("/hacker_net/lib/security.lua")
 local storage = dofile("/hacker_net/lib/storage.lua")
 
 local arguments = { ... }
@@ -160,6 +161,10 @@ config.monitorScale = type(existing.monitorScale) == "table" and common.deepCopy
 if role == "host" then
     print("Network: " .. common.NETWORK_LABEL .. " (" .. config.hostname .. ")")
     config.hostSecret = existing.hostSecret or common.randomToken(32)
+    config.requireJoinApproval = yesNo(
+        "Require host approval or a one-use invite for new players",
+        existing.requireJoinApproval ~= false
+    )
     config.backupInterval = tonumber(ask("Backup floppy mirror interval in seconds", existing.backupInterval or 20)) or 20
     config.maxClicksPerSecond = tonumber(ask("Maximum clicks per second per client", existing.maxClicksPerSecond or 15)) or 15
     config.tickSeconds = 1
@@ -175,6 +180,11 @@ if role == "host" then
     print("Host computer ID: #" .. os.getComputerID())
 else
     config.playerName = common.sanitizeName(ask("Your in-game/display name", existing.playerName or "Operator"), "Operator")
+    local accessCode = security.normalizeCode(ask(
+        "One-use JOIN/MOVE code (leave blank for host approval)",
+        existing.accessCode or ""
+    ))
+    config.accessCode = accessCode ~= "" and accessCode or nil
     config.hostId = tonumber(existing.hostId)
     config.hostPinned = existing.hostPinned == true
     local defaultTerminalMode = existing.terminalMode

@@ -8,7 +8,7 @@ storage.DISK_FILE = "hacker_net_state.db"
 
 local function validState(value)
     return type(value) == "table"
-        and (tonumber(value.schema) == 1 or tonumber(value.schema) == 2)
+        and (tonumber(value.schema) == 1 or tonumber(value.schema) == 2 or tonumber(value.schema) == 3)
         and type(value.accounts) == "table"
 end
 

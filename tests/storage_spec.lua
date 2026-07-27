@@ -10,7 +10,7 @@ local common = {
     readTable = function(path)
         if path == "disk/hacker_net_state.db" then
             return {
-                schema = 2,
+                schema = 3,
                 accounts = {},
                 saveCounter = 7,
                 savedAt = 123,

@@ -107,6 +107,7 @@ local config = {
     maxClicksPerSecond = 15,
     tickSeconds = 1,
     requireBackupDisk = false,
+    requireJoinApproval = true,
     monitors = {},
     monitorScale = {},
     displayConfigVersion = 3,
@@ -130,7 +131,7 @@ account.data = 1234
 account.lifetimeData = 4321
 account.cores.script = 2
 local state = {
-    schema = 2,
+    schema = 3,
     saveCounter = 4,
     nextAccountId = 2,
     accounts = {
@@ -182,6 +183,8 @@ dofile = function(path)
         return common
     elseif path == "/hacker_net/lib/display.lua" then
         return realDofile("hacker_net/lib/display.lua")
+    elseif path == "/hacker_net/lib/security.lua" then
+        return realDofile("hacker_net/lib/security.lua")
     elseif path == "/hacker_net/game/economy.lua" then
         return economy
     elseif path == "/hacker_net/lib/storage.lua" then
@@ -194,7 +197,7 @@ dofile = function(path)
         }
     elseif path == "/hacker_net/version.lua" then
         return {
-            version = "0.4.0",
+            version = "0.5.0",
         }
     end
     return realDofile(path)
@@ -209,13 +212,27 @@ local events = {
         77,
         common.packet("hello", {
             displayName = "New Player",
-            clientVersion = "0.4.0",
+            clientVersion = "0.5.0",
         }, "register-77"),
         common.PROTOCOL,
     },
+    { "mouse_click", 1, 19, 18 },
+    { "mouse_click", 1, 30, 15 },
+    {
+        "rednet_message",
+        77,
+        common.packet("hello", {
+            displayName = "New Player",
+            clientVersion = "0.5.0",
+            authNonce = "approved-nonce",
+        }, "connect-77"),
+        common.PROTOCOL,
+    },
+    { "mouse_click", 1, 5, 18 },
     { "mouse_click", 1, 5, 15 },
     { "mouse_click", 1, 40, 11 },
     { "mouse_click", 1, 15, 18 },
+    { "mouse_click", 1, 5, 6 },
     { "terminate" },
 }
 local eventIndex = 0
@@ -250,10 +267,20 @@ end
 if not rendered:find("PAUSE HTP NETWORK?", 1, true) then
     error("host UI did not render the pause confirmation")
 end
+if not rendered:find("PENDING JOIN REQUEST", 1, true)
+    or not rendered:find("NEW PLAYER APPROVAL", 1, true) then
+    error("host Security page did not render the pending join approval")
+end
 if not rendered:find("HN-000001", 1, true)
     or not rendered:find("Tester", 1, true)
     or not rendered:find("#42", 1, true) then
     error("host Players page did not render account identity fields")
+end
+if not rendered:find("SUMMARY", 1, true)
+    or not rendered:find("SET DATA", 1, true)
+    or not rendered:find("ACCESS", 1, true)
+    or not rendered:find("HISTORY", 1, true) then
+    error("host player editor did not render its account controls")
 end
 
 local registered = state.accounts["77"]
@@ -271,6 +298,12 @@ if not tostring(registered.id):match("^HN%-%d%d%d%d%d%d$") then
 end
 if type(registered.createdAt) ~= "number" then
     error("new client creation timestamp was not stored as a number")
+end
+if type(registered.clientSecret) ~= "string" or registered.clientSecret == "" then
+    error("approved client did not receive a saved terminal credential")
+end
+if not state.auditLog[1] or state.auditLog[1].action ~= "account_registered" then
+    error("approved registration was not written to the permanent audit log")
 end
 
 print("host_render_spec.lua: all tests passed")

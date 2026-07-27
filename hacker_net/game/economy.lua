@@ -205,6 +205,11 @@ function economy.newAccount(id, displayName, now, computerId)
         cores = {},
         recentRequests = {},
         recentRequestOrder = {},
+        purchaseHistory = {},
+        transferHistory = {},
+        revokedComputers = {},
+        accessStatus = "active",
+        accessReason = "",
         createdAt = now or 0,
         lastSeenAt = now or 0,
     }
@@ -231,6 +236,16 @@ function economy.normalizeAccount(account)
     account.cores = type(account.cores) == "table" and account.cores or {}
     account.recentRequests = type(account.recentRequests) == "table" and account.recentRequests or {}
     account.recentRequestOrder = type(account.recentRequestOrder) == "table" and account.recentRequestOrder or {}
+    account.purchaseHistory = type(account.purchaseHistory) == "table" and account.purchaseHistory or {}
+    account.transferHistory = type(account.transferHistory) == "table" and account.transferHistory or {}
+    account.revokedComputers = type(account.revokedComputers) == "table" and account.revokedComputers or {}
+    account.accessStatus = tostring(account.accessStatus or "active")
+    if account.accessStatus ~= "active"
+        and account.accessStatus ~= "suspended"
+        and account.accessStatus ~= "banned" then
+        account.accessStatus = "active"
+    end
+    account.accessReason = tostring(account.accessReason or ""):sub(1, 80)
     for id in pairs(account.cores) do
         if not coreById[id] then
             account.cores[id] = nil

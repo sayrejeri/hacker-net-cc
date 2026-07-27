@@ -128,12 +128,17 @@ keys = {
 
 local common = realDofile("hacker_net/lib/common.lua")
 local requestCounter = 0
+common.randomToken = function(length)
+    return string.rep("a", tonumber(length) or 16)
+end
 local config = {
     role = "client",
     hostname = "htp",
     playerName = "Tester",
     hostId = 99,
     hostPinned = true,
+    accountId = "HN-000001",
+    clientSecret = "client-secret",
     monitors = { left = "main" },
     monitorScale = { left = "auto" },
     primaryMonitor = "left",
@@ -161,6 +166,8 @@ dofile = function(path)
         return common
     elseif path == "/hacker_net/lib/display.lua" then
         return realDofile("hacker_net/lib/display.lua")
+    elseif path == "/hacker_net/lib/security.lua" then
+        return realDofile("hacker_net/lib/security.lua")
     elseif path == "/hacker_net/lib/updater.lua" then
         return {
             install = function()
@@ -169,7 +176,7 @@ dofile = function(path)
         }
     elseif path == "/hacker_net/version.lua" then
         return {
-            version = "0.4.0",
+            version = "0.5.0",
         }
     end
     return realDofile(path)
@@ -178,13 +185,27 @@ end
 printError = function() end
 sleep = function() end
 
+local security = dofile("/hacker_net/lib/security.lua")
+local fingerprint = security.hostFingerprint("host-secret")
+config.hostFingerprint = fingerprint
+
 local snapshot = {
     app = common.APP,
-    protocolVersion = 2,
+    protocolVersion = 3,
     kind = "snapshot",
     requestId = "req1",
     payload = {
         sessionToken = "session",
+        hostFingerprint = fingerprint,
+        hostId = 99,
+        authNonce = string.rep("a", 16),
+        authProof = security.hostProof(
+            config.clientSecret,
+            string.rep("a", 16),
+            99,
+            config.accountId,
+            fingerprint
+        ),
         account = {
             id = "HN-000001",
             displayName = "Tester",
@@ -350,6 +371,8 @@ local snapshot = {
             activeClients = 1,
             saveCounter = 1,
             backupDisks = 3,
+            hostFingerprint = fingerprint,
+            joinApproval = true,
         },
         notice = "Secure session established",
     },
@@ -357,7 +380,7 @@ local snapshot = {
 
 local rejected = {
     app = common.APP,
-    protocolVersion = 2,
+    protocolVersion = 3,
     kind = "error",
     requestId = "req2",
     payload = {
@@ -375,6 +398,25 @@ local rejected = {
     },
 }
 
+local transferReady = {
+    app = common.APP,
+    protocolVersion = 3,
+    kind = "snapshot",
+    requestId = "req3",
+    payload = {
+        sessionToken = "session",
+        account = snapshot.payload.account,
+        leaderboard = {},
+        server = snapshot.payload.server,
+        notice = "Transfer code ready",
+        details = {
+            code = "transfer_code",
+            transferCode = "MOVE-12345678",
+            expiresAt = 9999999999999,
+        },
+    },
+}
+
 local events = {
     { "rednet_message", 99, snapshot, common.PROTOCOL },
     { "key", keys.three },
@@ -382,6 +424,9 @@ local events = {
     { "rednet_message", 99, rejected, common.PROTOCOL },
     { "key", keys.two },
     { "monitor_touch", "left", 45, 5 },
+    { "key", keys.five },
+    { "monitor_touch", "left", 18, 13 },
+    { "rednet_message", 99, transferReady, common.PROTOCOL },
     { "terminate" },
 }
 local eventIndex = 0
@@ -410,6 +455,9 @@ end
 if not sent[2] or sent[2].message.kind ~= "buy_upgrade" then
     error("upgrade monitor touch did not send a purchase request")
 end
+if not sent[3] or sent[3].message.kind ~= "create_transfer" then
+    error("Network transfer control did not request a one-time transfer code")
+end
 
 local rendered = {}
 for _, write in ipairs(monitor.writes) do
@@ -427,6 +475,9 @@ if not rendered:find("NOT ENOUGH DATA", 1, true) then
 end
 if not rendered:find("SHORT 316", 1, true) then
     error("purchase error banner did not render the shortfall")
+end
+if not rendered:find("MOVE-12345678", 1, true) then
+    error("Network screen did not retain the one-time transfer code")
 end
 
 local sawRedPurchase = false

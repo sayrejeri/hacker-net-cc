@@ -4,6 +4,24 @@ Hacker Net is a server-wide clicker game for CC:Tweaked in All The Mods 10. One 
 
 The visual direction is inspired by neon terminal and light-cycle interfaces such as LDDestroier's TRON program, while Hacker Net's code, economy, screens, and host-authoritative clicker mechanics are original.
 
+## v0.5.0 administration, transfers, and access security
+
+- Upgraded saved host data from schema 2 to schema 3 without changing existing balances, cores, upgrades, or permanent Hacker Net account IDs
+- Rebuilt the Players page as a searchable touchscreen account editor
+- Added safe host controls for display names, current/lifetime Data, every core count, every upgrade level, and full progress resets
+- Added active, suspended, and banned account states with saved reasons and confirmation screens
+- Added host-side session revocation and old-computer revocation
+- Added persistent purchase history, transfer history, and a permanent host admin audit log
+- Added new-terminal approval as the default access policy
+- Added one-use `JOIN-########` invite codes with ten-minute expiration
+- Added one-use `MOVE-########` player transfer codes with ten-minute expiration and a transfer cooldown
+- Added automatic host approval for high-value or repeatedly transferred accounts
+- Added admin recovery transfers when the old computer is lost or destroyed
+- Made successful transfers revoke and log out the old computer, rotate terminal credentials, and prevent either computer from creating a duplicate profile
+- Added per-terminal authorization proofs, host-issued sessions derived from the saved host secret, and a visible host fingerprint
+- Added verified trusted-host replacement: a host restored from the same backup can move to a new CC:Tweaked computer ID without clients trusting an unrelated `htp` host
+- Added a Security page for join requests, transfer approvals, invite generation, denied terminals, the join policy, and the host fingerprint
+
 ## v0.4.0 HTP control and progression
 
 - Made `htp` the automatic network name for fresh hosts and clients
@@ -162,13 +180,14 @@ The main data file remains on the host at:
 
 ### Host controls and pages
 
-The host computer provides five touchscreen pages:
+The host computer provides six touchscreen pages:
 
 - Overview: health, uptime, players, balances, generation, saves, backups, and safe controls
-- Players: display name, permanent Hacker Net ID, computer ID, online state, and current balance
+- Players: searchable account list plus summary, core, upgrade, access, reset, rename, and recovery-transfer controls
+- Security: join approvals, high-value transfer approvals, one-use invites, denied terminals, join policy, and host fingerprint
 - Storage: internal save status and each connected backup floppy's disk ID, save number, and health
 - Displays: live monitor role, scale, and main-monitor controls
-- System: host/session details, queued requests, last-save state, and recent activity
+- System: host/session details, queued requests, last-save state, and the saved admin audit
 
 - `P`: open pause/resume confirmation
 - `S`: force a save and floppy mirror
@@ -183,8 +202,9 @@ Connected leaderboard and status monitors are read-only. The monitor assigned `h
 2. Attach any Advanced Monitors.
 3. Install Hacker Net as `client`.
 4. Enter a display name.
-5. Hacker Net automatically looks for the HTP network.
-6. Confirm the main monitor and assign any extra monitor roles. Automatic sizing is enabled by default.
+5. Enter a one-use `JOIN-########` or `MOVE-########` code if the host gave you one; otherwise leave it blank and wait for host approval.
+6. Hacker Net automatically looks for the HTP network.
+7. Confirm the main monitor and assign any extra monitor roles. Automatic sizing is enabled by default.
 
 With one connected monitor, Hacker Net automatically uses it as `main`. With several monitors, an adjacent monitor named for a computer side such as `left` or `top` is preferred; otherwise the saved primary monitor or first wired monitor is used. Extra monitors can continuously show cores, the leaderboard, personal stats, network status, or a mirror of the interactive UI. Hacker Net fits text to each display automatically unless a manual scale is selected. While a monitor is active, the computer defaults to the companion dashboard; use its Mode control or press `T` to switch views. If every monitor is disconnected or turned off, the computer automatically becomes the full game screen. Rerun `/hacker_net/configure.lua client` or press `M` to change the layout later.
 
@@ -199,6 +219,18 @@ With one connected monitor, Hacker Net automatically uses it as `main`. With sev
 - `U`: update
 - `Q`: close the client
 
+### Account transfers
+
+If the old computer still works:
+
+1. Open the Network page on the old client.
+2. Press **Transfer** and copy the displayed `MOVE-########` code.
+3. Install Hacker Net on the new computer and enter that code during client setup.
+4. High-value or frequently moved accounts wait on the host Security page for approval.
+5. After a successful move, the old computer is immediately revoked and cannot create a replacement profile.
+
+Transfer codes work once, expire after ten minutes, and never contain balances, cores, or upgrade data. Progress remains on the host. If the original computer is unavailable, select the account on the host Players page and use **Admin Move** with the new CC:Tweaked computer ID.
+
 ## Updates
 
 Press the Update button on either the host or a client, or rerun the matching install command. Updates stage every runtime file before replacing the installed version. Configuration and saved game data are not part of the replacement set.
@@ -211,12 +243,12 @@ At startup, the host tries these sources in order:
 2. Internal `.bak` state
 3. The newest valid `HACKER_NET_BACKUP` floppy
 
-If the host computer is replaced, install Hacker Net on the new computer, connect a labeled backup floppy, and start the host. Every player has a permanent Hacker Net account ID plus an authorized CC:Tweaked computer ID. The host keeps the account data needed for the planned account-transfer release.
+If the host computer is replaced, install Hacker Net on the new computer, connect a labeled backup floppy, and start the host. Schema 3 backups preserve the HTP host identity, accounts, authorization data, audit history, and transfers. Updated clients verify the restored fingerprint and per-account proof before accepting the new host computer ID.
 
 ## Security note
 
-Hacker Net validates all prices, earnings, and mutations on the host and rate-limits click requests. CC:Tweaked's Rednet protocol is not cryptographically secure, so this is designed for a normal community server rather than a hostile network where players are actively forging raw modem traffic.
+Hacker Net validates all prices, earnings, transfers, and mutations on the host and rate-limits click requests. Clients never submit balances or profile files. v0.5 adds keyed integrity checks and terminal credentials, but CC:Tweaked Rednet is not encrypted or cryptographically secure. Hacker Net is designed for a normal community server, not a hostile network where players can inspect and forge raw modem traffic.
 
 ## Project status
 
-v0.4 is the HTP UI and economy expansion. The full touchscreen admin editor, account transfers, stronger join approval, prestige, achievements, events, global goals, and specializations remain planned for later releases.
+v0.5 is the administration, secure-transfer, and terminal-access release. Prestige/Reboot progression, achievements and rewards, daily/weekly leaderboards, HTP-wide events, global goals, core specializations, per-core firmware, and advanced backup restore tools remain planned for later releases.
