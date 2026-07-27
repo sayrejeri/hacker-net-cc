@@ -1,6 +1,9 @@
 local economy = {}
 
 economy.MAX_VALUE = 9000000000000000
+economy.PRESTIGE_BASE = 5000000000
+economy.PRESTIGE_GROWTH = 8
+economy.PRESTIGE_BONUS = 0.25
 
 economy.CORE_TIERS = {
     {
@@ -193,6 +196,7 @@ function economy.newAccount(id, displayName, now, computerId)
         data = 0,
         lifetimeData = 0,
         totalClicks = 0,
+        runClicks = 0,
         clickLevel = 0,
         criticalLevel = 0,
         criticalHits = 0,
@@ -202,6 +206,12 @@ function economy.newAccount(id, displayName, now, computerId)
         overclockLevel = 0,
         coolingLevel = 0,
         fabricationLevel = 0,
+        prestigeCount = 0,
+        runDataEarned = 0,
+        runActiveSeconds = 0,
+        runStartedAt = now or 0,
+        fastestPrestigeSeconds = nil,
+        prestigeHistory = {},
         cores = {},
         recentRequests = {},
         recentRequestOrder = {},
@@ -224,6 +234,7 @@ function economy.normalizeAccount(account)
     account.data = safeNumber(account.data)
     account.lifetimeData = safeNumber(account.lifetimeData)
     account.totalClicks = math.floor(safeNumber(account.totalClicks))
+    account.runClicks = math.floor(safeNumber(account.runClicks))
     account.clickLevel = math.floor(safeNumber(account.clickLevel))
     account.criticalLevel = math.min(10, math.floor(safeNumber(account.criticalLevel)))
     account.criticalHits = math.floor(safeNumber(account.criticalHits))
@@ -233,6 +244,13 @@ function economy.normalizeAccount(account)
     account.overclockLevel = math.floor(safeNumber(account.overclockLevel))
     account.coolingLevel = math.min(10, math.floor(safeNumber(account.coolingLevel)))
     account.fabricationLevel = math.min(15, math.floor(safeNumber(account.fabricationLevel)))
+    account.prestigeCount = math.floor(safeNumber(account.prestigeCount))
+    account.runDataEarned = safeNumber(account.runDataEarned, account.lifetimeData)
+    account.runActiveSeconds = safeNumber(account.runActiveSeconds)
+    account.runStartedAt = tonumber(account.runStartedAt) or tonumber(account.createdAt) or 0
+    account.fastestPrestigeSeconds = tonumber(account.fastestPrestigeSeconds)
+    account.prestigeHistory = type(account.prestigeHistory) == "table"
+        and account.prestigeHistory or {}
     account.cores = type(account.cores) == "table" and account.cores or {}
     account.recentRequests = type(account.recentRequests) == "table" and account.recentRequests or {}
     account.recentRequestOrder = type(account.recentRequestOrder) == "table" and account.recentRequestOrder or {}
@@ -265,7 +283,16 @@ function economy.getUpgrade(id)
 end
 
 function economy.clickValue(account)
-    return 1 + (account.clickLevel or 0)
+    return math.max(1, math.floor((1 + (account.clickLevel or 0)) * economy.prestigeMultiplier(account)))
+end
+
+function economy.prestigeMultiplier(account)
+    return 1 + (math.floor(safeNumber(account.prestigeCount)) * economy.PRESTIGE_BONUS)
+end
+
+function economy.prestigeRequirement(account)
+    local count = math.floor(safeNumber(account.prestigeCount))
+    return boundedCost(economy.PRESTIGE_BASE * (economy.PRESTIGE_GROWTH ^ count))
 end
 
 function economy.upgradeLevel(account, upgradeId)
@@ -389,7 +416,7 @@ function economy.coreRate(account)
     for _, core in ipairs(economy.CORE_TIERS) do
         rate = rate + ((account.cores[core.id] or 0) * core.rate)
     end
-    return rate * economy.overclockMultiplier(account)
+    return rate * economy.overclockMultiplier(account) * economy.prestigeMultiplier(account)
 end
 
 function economy.rank(account)
@@ -440,11 +467,46 @@ function economy.applyClick(account, randomRoll)
 
     account.data = math.min(economy.MAX_VALUE, account.data + amount)
     account.lifetimeData = math.min(economy.MAX_VALUE, account.lifetimeData + amount)
+    account.runDataEarned = math.min(economy.MAX_VALUE, (account.runDataEarned or 0) + amount)
     account.totalClicks = account.totalClicks + 1
+    account.runClicks = (account.runClicks or 0) + 1
     return amount, {
         critical = critical,
         chain = chain,
         chainBonus = chainBonus,
+        criticalAmount = critical and amount - chainBonus or 0,
+    }
+end
+
+function economy.applyClicks(account, count, randomSource)
+    count = math.max(0, math.min(100000, math.floor(tonumber(count) or 0)))
+    local total = 0
+    local criticals = 0
+    local chains = 0
+    local highestCritical = 0
+    local longestChain = 0
+    for index = 1, count do
+        local roll
+        if type(randomSource) == "function" then
+            roll = randomSource(index)
+        end
+        local amount, result = economy.applyClick(account, roll)
+        total = total + amount
+        if result.critical then
+            criticals = criticals + 1
+            highestCritical = math.max(highestCritical, result.criticalAmount or amount)
+        end
+        if result.chain then
+            chains = chains + 1
+            longestChain = math.max(longestChain, economy.chainInterval(account) or 0)
+        end
+    end
+    return total, {
+        count = count,
+        criticals = criticals,
+        chains = chains,
+        highestCritical = highestCritical,
+        longestChain = longestChain,
     }
 end
 
@@ -456,7 +518,21 @@ function economy.applyProduction(account, seconds)
     end
     account.data = math.min(economy.MAX_VALUE, account.data + amount)
     account.lifetimeData = math.min(economy.MAX_VALUE, account.lifetimeData + amount)
+    account.runDataEarned = math.min(economy.MAX_VALUE, (account.runDataEarned or 0) + amount)
     return amount
+end
+
+function economy.networkWorth(account)
+    local worth = safeNumber(account.data)
+    for _, core in ipairs(economy.CORE_TIERS) do
+        local owned = math.floor(safeNumber(account.cores[core.id]))
+        if owned > 0 then
+            local estimate = core.baseCost * ((core.growth ^ owned) - 1) / math.max(0.0001, core.growth - 1)
+            worth = math.min(economy.MAX_VALUE, worth + math.min(economy.MAX_VALUE, estimate))
+        end
+    end
+    worth = worth + (safeNumber(account.prestigeCount) * economy.PRESTIGE_BASE)
+    return math.min(economy.MAX_VALUE, worth)
 end
 
 local function notEnoughData(account, cost)
@@ -640,6 +716,7 @@ function economy.snapshot(account)
         data = account.data,
         lifetimeData = account.lifetimeData,
         totalClicks = account.totalClicks,
+        runClicks = account.runClicks,
         clickLevel = account.clickLevel,
         clickValue = economy.clickValue(account),
         clickUpgradeCost = economy.clickUpgradeCost(account),
@@ -656,6 +733,20 @@ function economy.snapshot(account)
         coolingLevel = account.coolingLevel,
         fabricationLevel = account.fabricationLevel,
         fabricationDiscount = economy.fabricationDiscount(account),
+        prestigeCount = account.prestigeCount,
+        prestigeMultiplier = economy.prestigeMultiplier(account),
+        prestigeRequirement = economy.prestigeRequirement(account),
+        runDataEarned = account.runDataEarned,
+        runActiveSeconds = account.runActiveSeconds,
+        fastestPrestigeSeconds = account.fastestPrestigeSeconds,
+        canPrestige = account.runDataEarned >= economy.prestigeRequirement(account),
+        networkWorth = economy.networkWorth(account),
+        selectedTitle = account.selectedTitle,
+        achievementPoints = account.achievementPoints,
+        taskStreak = account.taskStreak,
+        communityCodeSet = account.communityCodeVerifier ~= nil,
+        pinSet = account.pinVerifier ~= nil,
+        leaderboardAnonymous = account.leaderboardAnonymous == true,
         coreRate = economy.coreRate(account),
         rank = economy.rank(account),
         cores = cores,
@@ -672,6 +763,8 @@ function economy.leaderboard(accounts, limit)
             lifetimeData = account.lifetimeData,
             rate = economy.coreRate(account),
             rank = economy.rank(account),
+            prestige = account.prestigeCount or 0,
+            title = account.selectedTitle,
         }
     end
     table.sort(board, function(left, right)

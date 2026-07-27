@@ -99,12 +99,12 @@ keys = {
 
 local common = realDofile("hacker_net/lib/common.lua")
 local economy = realDofile("hacker_net/game/economy.lua")
+local progression = realDofile("hacker_net/game/progression.lua")
 local config = {
     role = "host",
     hostname = "htp",
     hostSecret = "test-secret",
     backupInterval = 20,
-    maxClicksPerSecond = 15,
     tickSeconds = 1,
     requireBackupDisk = false,
     requireJoinApproval = true,
@@ -144,6 +144,14 @@ local state = {
 
 local storage = {
     BACKUP_LABEL = "HACKER_NET_BACKUP",
+    STATE_PATH = "/hacker_net/data/state.db",
+    ROLE_NAMES = {
+        data = "LIVE DATA",
+        backup = "BACKUP",
+        archive = "HISTORY ARCHIVE",
+        recovery = "RECOVERY",
+        update = "UPDATE SPACE",
+    },
     load = function()
         return state, "render test"
     end,
@@ -154,16 +162,35 @@ local storage = {
             { drive = "drive_3", mount = "disk3", path = "disk3/hacker_net_state.db" },
         }
     end,
+    roleMounts = function()
+        return {}
+    end,
+    assignedRoleCount = function()
+        return 0
+    end,
     backupStatus = function()
-        return {
+        local result = {
             {
+                key = "disk:10",
                 drive = "drive_1",
                 mount = "disk",
                 diskId = 10,
+                alias = "GREEN",
+                role = "backup",
+                writable = true,
+                free = 750000,
+                capacity = 1000000,
+                path = "disk/hacker_net/backup.db",
                 valid = true,
                 saveCounter = state.saveCounter,
             },
         }
+        result.internal = {
+            free = 500000,
+            capacity = 1000000,
+            selectedPrimary = true,
+        }
+        return result
     end,
     save = function(target)
         target.saveCounter = (target.saveCounter or 0) + 1
@@ -187,6 +214,8 @@ dofile = function(path)
         return realDofile("hacker_net/lib/security.lua")
     elseif path == "/hacker_net/game/economy.lua" then
         return economy
+    elseif path == "/hacker_net/game/progression.lua" then
+        return progression
     elseif path == "/hacker_net/lib/storage.lua" then
         return storage
     elseif path == "/hacker_net/lib/updater.lua" then
@@ -197,7 +226,7 @@ dofile = function(path)
         }
     elseif path == "/hacker_net/version.lua" then
         return {
-            version = "0.5.0",
+            version = "0.6.0",
         }
     end
     return realDofile(path)
@@ -212,7 +241,7 @@ local events = {
         77,
         common.packet("hello", {
             displayName = "New Player",
-            clientVersion = "0.5.0",
+            clientVersion = "0.6.0",
         }, "register-77"),
         common.PROTOCOL,
     },
@@ -223,16 +252,17 @@ local events = {
         77,
         common.packet("hello", {
             displayName = "New Player",
-            clientVersion = "0.5.0",
+            clientVersion = "0.6.0",
             authNonce = "approved-nonce",
         }, "connect-77"),
         common.PROTOCOL,
     },
-    { "mouse_click", 1, 5, 18 },
-    { "mouse_click", 1, 5, 15 },
-    { "mouse_click", 1, 40, 11 },
-    { "mouse_click", 1, 15, 18 },
+    { "mouse_click", 1, 10, 18 },
     { "mouse_click", 1, 5, 6 },
+    { "mouse_click", 1, 35, 7 },
+    { "mouse_click", 1, 32, 18 },
+    { "mouse_click", 1, 4, 18 },
+    { "mouse_click", 1, 5, 15 },
     { "terminate" },
 }
 local eventIndex = 0
@@ -268,7 +298,8 @@ if not rendered:find("PAUSE HTP NETWORK?", 1, true) then
     error("host UI did not render the pause confirmation")
 end
 if not rendered:find("PENDING JOIN REQUEST", 1, true)
-    or not rendered:find("NEW PLAYER APPROVAL", 1, true) then
+    or not rendered:find("New Player", 1, true)
+    or not rendered:find("COMPUTER #77", 1, true) then
     error("host Security page did not render the pending join approval")
 end
 if not rendered:find("HN-000001", 1, true)
@@ -279,8 +310,15 @@ end
 if not rendered:find("SUMMARY", 1, true)
     or not rendered:find("SET DATA", 1, true)
     or not rendered:find("ACCESS", 1, true)
-    or not rendered:find("HISTORY", 1, true) then
+    or not rendered:find("HISTORY", 1, true)
+    or not rendered:find("NEW ACCESS CODE", 1, true)
+    or not rendered:find("CLEAR PIN", 1, true) then
     error("host player editor did not render its account controls")
+end
+if not rendered:find("ROLE BACKUP", 1, true)
+    or not rendered:find("GREEN", 1, true)
+    or not rendered:find("COMPUTER FREE", 1, true) then
+    error("host Storage page did not render assigned media and capacity")
 end
 
 local registered = state.accounts["77"]

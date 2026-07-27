@@ -27,6 +27,24 @@ fs = {
     exists = function(path)
         return path == "disk/hacker_net_state.db"
     end,
+    isReadOnly = function()
+        return false
+    end,
+    isDir = function()
+        return false
+    end,
+    getDir = function(path)
+        return path:match("^(.*)/[^/]+$") or ""
+    end,
+    getFreeSpace = function()
+        return 500000
+    end,
+    getCapacity = function()
+        return 1000000
+    end,
+    getSize = function()
+        return 100
+    end,
 }
 
 peripheral = {
@@ -64,5 +82,7 @@ assert(statuses[1].diskId == 42, "backup status disk ID")
 assert(statuses[1].valid == true, "backup status validity")
 assert(statuses[1].saveCounter == 7, "backup status save number")
 assert(statuses[1].savedAt == 123, "backup status saved time")
+assert(statuses[1].role == "backup", "legacy backup label did not migrate to backup role")
+assert(statuses.internal.free == 500000, "internal free space was not reported")
 
 print("storage_spec.lua: all tests passed")

@@ -1,4 +1,5 @@
 local common = dofile("/hacker_net/lib/common.lua")
+local storage = dofile("/hacker_net/lib/storage.lua")
 local version = dofile("/hacker_net/version.lua")
 
 local updater = {}
@@ -43,7 +44,15 @@ function updater.install(role)
         return false, err
     end
 
-    local path = "/hacker_net/.updater.lua"
+    local config = common.loadConfig() or {}
+    local mount = storage.bestUpdateMount(config, #body + 4096)
+    local path = mount
+        and fs.combine(mount, "hacker_net_update/updater.lua")
+        or "/hacker_net/.updater.lua"
+    local directory = fs.getDir(path)
+    if directory ~= "" and not fs.exists(directory) then
+        fs.makeDir(directory)
+    end
     local handle = fs.open(path, "w")
     if not handle then
         return false, "Could not write updater"

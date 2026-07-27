@@ -117,6 +117,9 @@ keys = {
     three = 3,
     four = 4,
     five = 5,
+    six = 6,
+    seven = 7,
+    backspace = 14,
     space = 57,
     enter = 28,
     r = 19,
@@ -176,7 +179,7 @@ dofile = function(path)
         }
     elseif path == "/hacker_net/version.lua" then
         return {
-            version = "0.5.0",
+            version = "0.6.0",
         }
     end
     return realDofile(path)
@@ -424,7 +427,7 @@ local events = {
     { "rednet_message", 99, rejected, common.PROTOCOL },
     { "key", keys.two },
     { "monitor_touch", "left", 45, 5 },
-    { "key", keys.five },
+    { "key", keys.seven },
     { "monitor_touch", "left", 18, 13 },
     { "rednet_message", 99, transferReady, common.PROTOCOL },
     { "terminate" },

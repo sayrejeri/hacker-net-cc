@@ -147,8 +147,8 @@ print("          HTP NETWORK CONFIG")
 print("========================================")
 term.setTextColor(colors.white)
 
-if role ~= "host" and role ~= "client" then
-    printError("Role must be host or client.")
+if role ~= "host" and role ~= "client" and role ~= "community" then
+    printError("Role must be host, client, or community.")
     return false
 end
 
@@ -166,19 +166,23 @@ if role == "host" then
         existing.requireJoinApproval ~= false
     )
     config.backupInterval = tonumber(ask("Backup floppy mirror interval in seconds", existing.backupInterval or 20)) or 20
-    config.maxClicksPerSecond = tonumber(ask("Maximum clicks per second per client", existing.maxClicksPerSecond or 15)) or 15
+    config.maxClicksPerSecond = nil
     config.tickSeconds = 1
-    config.requireBackupDisk = yesNo("Require a HACKER_NET_BACKUP floppy before starting", existing.requireBackupDisk or false)
+    config.requireBackupDisk = yesNo("Require at least one assigned BACKUP disk before starting", existing.requireBackupDisk or false)
+    config.storageAssignments = type(existing.storageAssignments) == "table"
+        and common.deepCopy(existing.storageAssignments) or {}
+    config.publicLeaderboardCategories = type(existing.publicLeaderboardCategories) == "table"
+        and common.deepCopy(existing.publicLeaderboardCategories) or nil
     configureMonitors(config, "host", { "leaderboard", "status", "host", "off" }, "status")
 
-    if yesNo("Label every inserted blank floppy HACKER_NET_BACKUP now", true) then
+    if yesNo("Assign every inserted blank floppy as a BACKUP now", true) then
         local labeled = storage.labelBlankFloppies()
         print("Labeled " .. #labeled .. " blank backup floppy/floppies.")
     end
     os.setComputerLabel("HTP Network Host")
     print("")
     print("Host computer ID: #" .. os.getComputerID())
-else
+elseif role == "client" then
     config.playerName = common.sanitizeName(ask("Your in-game/display name", existing.playerName or "Operator"), "Operator")
     local accessCode = security.normalizeCode(ask(
         "One-use JOIN/MOVE code (leave blank for host approval)",
@@ -208,6 +212,25 @@ else
         "status"
     )
     os.setComputerLabel("HTP - " .. config.playerName)
+else
+    config.terminalName = common.sanitizeName(
+        ask("Community Terminal name", existing.terminalName or "Community Access"),
+        "Community Access"
+    )
+    local accessCode = security.normalizeCode(ask(
+        "One-use JOIN code for terminal approval (leave blank for host approval)",
+        existing.accessCode or ""
+    ))
+    config.accessCode = accessCode ~= "" and accessCode or nil
+    config.hostId = tonumber(existing.hostId)
+    config.hostPinned = existing.hostPinned == true
+    configureMonitors(
+        config,
+        "main",
+        { "public", "leaderboard", "status", "mirror", "off" },
+        "leaderboard"
+    )
+    os.setComputerLabel("HTP Community - " .. config.terminalName)
 end
 
 local ok, err = common.saveConfig(config)

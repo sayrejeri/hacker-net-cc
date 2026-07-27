@@ -71,7 +71,7 @@ local state = security.normalizeState({
         ["42"] = account,
     },
 })
-equal(state.schema, 3, "schema migration")
+equal(state.schema, 4, "schema migration")
 equal(account.accessStatus, "active", "account access migration")
 equal(account.computerHistory[1], 42, "computer history migration")
 equal(account.data, 100, "schema migration preserves balance")
@@ -187,5 +187,67 @@ local accessOk = security.setAccess(highValue, "banned", "Testing")
 equal(accessOk, true, "set banned access")
 equal(highValue.accessStatus, "banned", "banned state")
 equal(highValue.accessReason, "Testing", "ban reason")
+
+local communityCode = assert(security.issueCommunityCode(
+    state,
+    transferred,
+    "host-secret",
+    nowValue
+))
+if not communityCode:match("^%d%d%d%d%-%d%d%d%d$") then
+    error("community access code format")
+end
+local communityAccount, communityError = security.findAccountByCommunityCode(
+    state,
+    "host-secret",
+    communityCode
+)
+equal(communityError, nil, "community code lookup error")
+equal(communityAccount, transferred, "community code account")
+local wrongHostAccount = security.findAccountByCommunityCode(
+    state,
+    "different-host-secret",
+    communityCode
+)
+equal(wrongHostAccount, nil, "community code is bound to host secret")
+
+local pinOk, pinError = security.setPin(transferred, "host-secret", "123456")
+equal(pinOk, true, "set community PIN")
+equal(pinError, nil, "set community PIN error")
+equal(security.verifyPin(transferred, "host-secret", "123456"), true, "verify community PIN")
+equal(security.verifyPin(transferred, "host-secret", "654321"), false, "reject wrong community PIN")
+
+local quick = assert(security.createQuickLogin(
+    state,
+    transferred,
+    "host-secret",
+    nowValue
+))
+if not quick.code:match("^QL%-%d%d%d%d%d%d$") then
+    error("quick login code format")
+end
+local quickAccount = security.consumeQuickLogin(state, quick.code, nowValue + 1)
+equal(quickAccount, transferred, "consume quick login")
+local quickReuse = security.consumeQuickLogin(state, quick.code, nowValue + 2)
+equal(quickReuse, nil, "quick login is one-use")
+
+local terminalRequest, terminalCreated = security.queueCommunityTerminal(
+    state,
+    123,
+    "Spawn Kiosk",
+    nowValue
+)
+equal(terminalCreated, true, "create community terminal request")
+equal(terminalRequest.computerId, 123, "community terminal computer")
+local terminal = security.approveCommunityTerminal(
+    state,
+    123,
+    "Spawn Kiosk",
+    nowValue + 1
+)
+equal(terminal.status, "active", "approve community terminal")
+equal(state.communityTerminalRequests["123"], nil, "clear terminal request")
+equal(security.setCommunityTerminalStatus(state, 123, "revoked"), true, "revoke community terminal")
+equal(terminal.status, "revoked", "community terminal revoked status")
 
 print("security_spec.lua: all tests passed")

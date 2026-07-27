@@ -14,6 +14,7 @@ local ROLE_MINIMUMS = {
     mirror = { 40, 16 },
     cores = { 42, 16 },
     leaderboard = { 32, 12 },
+    public = { 32, 12 },
     stats = { 34, 14 },
     status = { 36, 14 },
     host = { 46, 18 },

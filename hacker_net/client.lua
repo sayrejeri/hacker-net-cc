@@ -23,7 +23,13 @@ local replacementCandidate
 local sessionToken
 local account
 local leaderboard = {}
+local leaderboards = {}
+local leaderboardCategories = {}
+local leaderboardPlacements = {}
+local leaderboardCategoryIndex = 1
 local server = {}
+local dailyTask
+local achievements
 local connected = false
 local lastHostSeen = -100
 local page = "main"
@@ -46,13 +52,21 @@ local startupStage = "OPENING MODEMS"
 local accessState = "connecting"
 local transferCode
 local transferExpiresAt
+local quickLoginCode
+local quickLoginExpiresAt
+local communityAccessCode
+local pinEntry
+local queuedHackClicks = 0
+local prestigeConfirmUntil
 
-local PAGE_ORDER = { "main", "cores", "power", "rank", "net" }
+local PAGE_ORDER = { "main", "cores", "power", "progress", "rank", "access", "net" }
 local PAGE_LABELS = {
     main = "HACK",
     cores = "CORES",
     power = "POWER",
+    progress = "REBOOT",
     rank = "RANK",
+    access = "ACCESS",
     net = "NET",
 }
 
@@ -298,6 +312,11 @@ local function handleMessage(senderId, message, protocol)
         startupStage = "NETWORK READY"
         account = message.payload.account or account
         leaderboard = message.payload.leaderboard or leaderboard
+        leaderboards = message.payload.leaderboards or leaderboards
+        leaderboardCategories = message.payload.leaderboardCategories or leaderboardCategories
+        leaderboardPlacements = message.payload.placements or leaderboardPlacements
+        dailyTask = message.payload.task or dailyTask
+        achievements = message.payload.achievements or achievements
         server = message.payload.server or server
         if message.payload.notice then
             if request and request.kind == "create_transfer"
@@ -311,6 +330,40 @@ local function handleMessage(senderId, message, protocol)
                     colors.yellow,
                     10
                 )
+            elseif request and request.kind == "create_quick_login"
+                and message.payload.details
+                and message.payload.details.quickCode then
+                quickLoginCode = message.payload.details.quickCode
+                quickLoginExpiresAt = message.payload.details.expiresAt
+                showBanner(
+                    "QUICK LOGIN",
+                    quickLoginCode .. "  |  ONE USE  |  TWO MINUTES",
+                    colors.yellow,
+                    10
+                )
+            elseif request and request.kind == "regenerate_community_code"
+                and message.payload.details
+                and message.payload.details.accessCode then
+                communityAccessCode = message.payload.details.accessCode
+                showBanner(
+                    "COMMUNITY ACCESS CODE",
+                    communityAccessCode .. "  |  SAVE THIS CODE",
+                    colors.yellow,
+                    12
+                )
+            elseif request and request.kind == "set_pin" then
+                pinEntry = nil
+                showBanner("COMMUNITY PIN", "SIX-DIGIT PIN UPDATED", colors.lime, 4)
+            elseif request and request.kind == "prestige" then
+                local details = message.payload.details or {}
+                showBanner(
+                    "SYSTEM REBOOT COMPLETE",
+                    "PRESTIGE " .. tostring(details.prestige or account.prestigeCount)
+                        .. "  |  PERMANENT x"
+                        .. string.format("%.2f", tonumber(details.multiplier) or 1),
+                    colors.magenta,
+                    7
+                )
             elseif request and (request.kind == "buy_core" or request.kind == "buy_upgrade") then
                 local details = message.payload.details or {}
                 local detail = message.payload.notice
@@ -318,12 +371,38 @@ local function handleMessage(senderId, message, protocol)
                     detail = detail .. "  |  BALANCE " .. common.formatNumber(details.balance)
                 end
                 showBanner("PURCHASE COMPLETE", detail, colors.lime, 3.5)
-            elseif request and request.kind == "click" then
+            elseif request and (request.kind == "click" or request.kind == "hack_batch") then
                 setNotice(message.payload.notice, colors.lime)
             elseif request and request.kind == "hello" then
                 setNotice("Secure link established with host #" .. tostring(senderId), colors.lime)
             else
                 setNotice(message.payload.notice, colors.lime)
+            end
+            local details = message.payload.details or {}
+            local unlocked = details.achievements
+            if type(unlocked) == "table" and unlocked[1] then
+                showBanner(
+                    "ACHIEVEMENT UNLOCKED",
+                    tostring(unlocked[1].name) .. "  |  TITLE " .. tostring(unlocked[1].title),
+                    colors.yellow,
+                    6
+                )
+            elseif type(details.taskCompleted) == "table" then
+                showBanner(
+                    "DAILY TASK COMPLETE",
+                    "+" .. common.formatNumber(details.taskCompleted.reward)
+                        .. " DATA  |  STREAK " .. tostring(details.taskCompleted.streak),
+                    colors.lime,
+                    6
+                )
+            elseif type(details.taskCompletions) == "table" and details.taskCompletions[1] then
+                showBanner(
+                    "DAILY TASK COMPLETE",
+                    "+" .. common.formatNumber(details.taskCompletions[1].reward)
+                        .. " DATA  |  STREAK " .. tostring(details.taskCompletions[1].streak),
+                    colors.lime,
+                    6
+                )
             end
         elseif server.paused then
             setNotice("Host paused the network", colors.orange)
@@ -365,6 +444,23 @@ local function handleMessage(senderId, message, protocol)
             )
         elseif details.code == "upgrade_maxed" then
             showBanner("MAX LEVEL", "THIS UPGRADE IS ALREADY COMPLETE", colors.gray, 3.5)
+        elseif details.code == "prestige_locked" then
+            showBanner(
+                "REBOOT NOT READY",
+                "NEED " .. common.formatNumber(details.need)
+                    .. " RUN DATA  |  SHORT " .. common.formatNumber(details.short),
+                colors.red,
+                5
+            )
+        elseif details.code == "account_active_elsewhere" then
+            showBanner(
+                "ACCOUNT ACTIVE ELSEWHERE",
+                "LOG OUT OF THE OTHER COMMUNITY OR PERSONAL TERMINAL",
+                colors.orange,
+                6
+            )
+        elseif details.code == "community_pin_invalid" then
+            showBanner("INVALID PIN", "ENTER EXACTLY SIX DIGITS", colors.red, 4)
         elseif details.code == "join_pending" then
             connected = false
             accessState = "pending"
@@ -413,7 +509,9 @@ local function handleMessage(senderId, message, protocol)
             connected = false
             accessState = "code_error"
             showBanner("CLIENT UPDATE REQUIRED", "PRESS U TO INSTALL v" .. tostring(details.requiredVersion or "0.5.0"), colors.orange, 8)
-        elseif request and (request.kind == "buy_core" or request.kind == "buy_upgrade") then
+        elseif request and (request.kind == "buy_core"
+            or request.kind == "buy_upgrade"
+            or request.kind == "prestige") then
             showBanner("PURCHASE REJECTED", errorMessage, colors.red, 4)
         else
             setNotice(errorMessage, colors.red)
@@ -681,6 +779,17 @@ local function drawMain(target, display)
             top + 2,
             "CRIT " .. tostring(critical) .. "% x4  //  CHAIN " .. chainText,
             colors.purple,
+            colors.black,
+            width - 3
+        )
+    end
+    if queuedHackClicks > 0 and top + 3 <= bottom then
+        writeAt(
+            target,
+            2,
+            top + 3,
+            "LOCAL CLICK QUEUE  " .. common.formatNumber(queuedHackClicks),
+            colors.yellow,
             colors.black,
             width - 3
         )
@@ -1037,22 +1146,291 @@ local function drawPower(target, display)
     finishScreen(target, display, width, height)
 end
 
+local function drawProgress(target, display)
+    if not account then
+        drawNoAccount(target, display, "SYSTEM REBOOT")
+        return
+    end
+    local width, height, top, bottom = baseScreen(target, "SYSTEM REBOOT", true)
+    local requirement = tonumber(account.prestigeRequirement) or 0
+    local earned = tonumber(account.runDataEarned) or 0
+    local ready = account.canPrestige == true
+    writeAt(
+        target,
+        2,
+        top,
+        "PRESTIGE " .. tostring(account.prestigeCount or 0)
+            .. "  //  PERMANENT OUTPUT x"
+            .. string.format("%.2f", tonumber(account.prestigeMultiplier) or 1),
+        colors.magenta,
+        colors.black,
+        width - 3
+    )
+    if top + 1 <= bottom then
+        writeAt(
+            target,
+            2,
+            top + 1,
+            "RUN DATA " .. common.formatNumber(earned)
+                .. " / " .. common.formatNumber(requirement),
+            ready and colors.lime or colors.lightGray,
+            colors.black,
+            width - 3
+        )
+    end
+    if top + 2 <= bottom then
+        writeAt(
+            target,
+            2,
+            top + 2,
+            "RUN TIME " .. common.formatDuration(account.runActiveSeconds or 0)
+                .. "  //  BEST "
+                .. (account.fastestPrestigeSeconds
+                    and common.formatDuration(account.fastestPrestigeSeconds) or "NONE"),
+            colors.lightGray,
+            colors.black,
+            width - 3
+        )
+    end
+    if dailyTask and top + 4 <= bottom then
+        writeAt(
+            target,
+            2,
+            top + 4,
+            "DAILY: " .. tostring(dailyTask.name):upper()
+                .. "  " .. common.formatNumber(dailyTask.progress)
+                .. "/" .. common.formatNumber(dailyTask.target),
+            dailyTask.completed and colors.lime or colors.cyan,
+            colors.black,
+            width - 3
+        )
+        if top + 5 <= bottom then
+            writeAt(
+                target,
+                2,
+                top + 5,
+                "REWARD " .. common.formatNumber(dailyTask.reward)
+                    .. "  //  STREAK " .. tostring(dailyTask.streak or 0),
+                colors.lightGray,
+                colors.black,
+                width - 3
+            )
+        end
+    end
+    if achievements and top + 7 <= bottom then
+        writeAt(
+            target,
+            2,
+            top + 7,
+            "ACHIEVEMENT POINTS " .. common.formatNumber(achievements.points or 0)
+                .. "  //  TITLE " .. tostring(achievements.selectedTitle or "NONE"),
+            colors.yellow,
+            colors.black,
+            width - 3
+        )
+    end
+    button(
+        target,
+        display,
+        "prestige",
+        2,
+        math.max(top, bottom - 1),
+        width - 1,
+        bottom,
+        ready and prestigeConfirmUntil and os.clock() < prestigeConfirmUntil
+            and "TAP AGAIN: RESET CORES + UPGRADES"
+            or ready and "PREVIEW SYSTEM REBOOT"
+            or ("SHORT " .. common.formatNumber(math.max(0, requirement - earned)) .. " RUN DATA"),
+        ready and colors.magenta or colors.red,
+        isPlayable(),
+        nil
+    )
+    finishScreen(target, display, width, height)
+end
+
+local function leaderboardValue(categoryId, value)
+    if categoryId == "fastest_prestige" then
+        return common.formatDuration(value)
+    end
+    return common.formatNumber(value)
+end
+
 local function drawLeaderboard(target, display)
-    local width, height, top, bottom = baseScreen(target, "GLOBAL RANK", account ~= nil)
-    writeAt(target, 2, top, "NODE", colors.lightGray, colors.black, math.max(1, width - 16))
-    writeAt(target, math.max(2, width - 12), top, "LIFETIME", colors.lightGray)
-    local maxRows = math.max(1, bottom - top)
-    for index = 1, math.min(#leaderboard, maxRows) do
-        local row = leaderboard[index]
+    local categories = leaderboardCategories
+    if #categories == 0 then
+        categories = { "lifetime" }
+    end
+    leaderboardCategoryIndex = common.clamp(
+        leaderboardCategoryIndex,
+        1,
+        #categories
+    )
+    local categoryId = categories[leaderboardCategoryIndex]
+    local rows = leaderboards[categoryId]
+    if type(rows) ~= "table" and categoryId == "lifetime" then
+        rows = {}
+        for index, oldRow in ipairs(leaderboard) do
+            rows[index] = {
+                rank = index,
+                name = oldRow.name,
+                value = oldRow.lifetimeData,
+                movement = 0,
+            }
+        end
+    end
+    rows = type(rows) == "table" and rows or {}
+    local categoryName = categoryId:gsub("_", " "):upper()
+    local width, height, top, bottom = baseScreen(target, categoryName, account ~= nil)
+    button(target, display, "rank_prev", 2, top, 9, top, "< BOARD", colors.blue, #categories > 1)
+    local pageText = tostring(leaderboardCategoryIndex) .. "/" .. tostring(#categories)
+    writeAt(target, centeredX(width, pageText), top, pageText, colors.lightGray)
+    button(target, display, "rank_next", width - 8, top, width - 1, top, "BOARD >", colors.blue, #categories > 1)
+    local maxRows = math.max(1, bottom - top - 1)
+    for index = 1, math.min(#rows, maxRows) do
+        local row = rows[index]
         local y = top + index
-        local name = index .. ". " .. tostring(row.name)
+        local movement = tonumber(row.movement) or 0
+        local moveText = movement > 0 and (" UP" .. movement)
+            or movement < 0 and (" DN" .. math.abs(movement)) or ""
+        local name = tostring(row.rank or index) .. ". " .. tostring(row.name) .. moveText
         writeAt(target, 2, y, name, index == 1 and colors.yellow or colors.cyan, colors.black, math.max(1, width - 15))
-        local amount = common.formatNumber(row.lifetimeData)
+        local amount = leaderboardValue(categoryId, row.value)
         writeAt(target, math.max(2, width - #amount - 1), y, amount, colors.white)
     end
-    if #leaderboard == 0 then
+    local placement = leaderboardPlacements[categoryId]
+    if placement and bottom > top + 1 then
+        local text = "YOUR RANK #" .. tostring(placement.rank)
+            .. "  //  " .. leaderboardValue(categoryId, placement.value)
+        writeAt(target, 2, bottom, text, colors.lime, colors.black, width - 3)
+    elseif #rows == 0 then
         writeAt(target, 2, math.min(bottom, top + 2), connected and "No ranked nodes yet" or "Host offline", connected and colors.lightGray or colors.red)
     end
+    finishScreen(target, display, width, height)
+end
+
+local function drawPinPad(target, display, width, height, top, bottom)
+    writeAt(
+        target,
+        centeredX(width, "ENTER NEW SIX-DIGIT PIN"),
+        top,
+        "ENTER NEW SIX-DIGIT PIN",
+        colors.cyan
+    )
+    local shown = string.rep("*", #(pinEntry or ""))
+    writeAt(target, centeredX(width, shown .. "_"), top + 1, shown .. "_", colors.white)
+    local digits = { "1", "2", "3", "4", "5", "6", "7", "8", "9", "C", "0", "<" }
+    local keypadTop = top + 3
+    local keypadBottom = math.max(keypadTop + 3, bottom - 2)
+    local rowHeight = math.max(1, math.floor((keypadBottom - keypadTop + 1) / 4))
+    local columnWidth = math.max(3, math.floor((width - 4) / 3))
+    for index, digit in ipairs(digits) do
+        local row = math.floor((index - 1) / 3)
+        local column = (index - 1) % 3
+        local x1 = 2 + column * columnWidth
+        local x2 = column == 2 and width - 1 or x1 + columnWidth - 2
+        local y1 = keypadTop + row * rowHeight
+        local y2 = math.min(keypadBottom, y1 + rowHeight - 1)
+        local action = digit == "C" and "pin_cancel"
+            or digit == "<" and "pin_back"
+            or "pin_digit"
+        button(
+            target,
+            display,
+            action,
+            x1,
+            y1,
+            x2,
+            y2,
+            digit,
+            digit == "C" and colors.red or digit == "<" and colors.orange or colors.blue,
+            true,
+            digit
+        )
+    end
+    button(
+        target,
+        display,
+        "pin_save",
+        2,
+        bottom - 1,
+        width - 1,
+        bottom,
+        #(pinEntry or "") == 6 and "SAVE COMMUNITY PIN" or "ENTER SIX DIGITS",
+        #(pinEntry or "") == 6 and colors.lime or colors.gray,
+        #(pinEntry or "") == 6
+    )
+    finishScreen(target, display, width, height)
+end
+
+local function drawAccess(target, display)
+    if not account then
+        drawNoAccount(target, display, "COMMUNITY ACCESS")
+        return
+    end
+    local width, height, top, bottom = baseScreen(target, "COMMUNITY ACCESS", true)
+    if pinEntry ~= nil then
+        drawPinPad(target, display, width, height, top, bottom)
+        return
+    end
+    if quickLoginExpiresAt and common.now() >= quickLoginExpiresAt then
+        quickLoginCode = nil
+        quickLoginExpiresAt = nil
+    end
+    writeAt(target, 2, top, "ACCOUNT ID  " .. tostring(account.id), colors.cyan, colors.black, width - 3)
+    if top + 1 <= bottom then
+        writeAt(
+            target,
+            2,
+            top + 1,
+            "PERMANENT CODE  " .. tostring(communityAccessCode
+                or (account.communityCodeSet and "ACTIVE - REGENERATE TO VIEW" or "NOT CREATED")),
+            communityAccessCode and colors.yellow or colors.lightGray,
+            colors.black,
+            width - 3
+        )
+    end
+    if top + 2 <= bottom then
+        writeAt(
+            target,
+            2,
+            top + 2,
+            "QUICK LOGIN  " .. tostring(quickLoginCode or "NONE"),
+            quickLoginCode and colors.yellow or colors.lightGray,
+            colors.black,
+            width - 3
+        )
+    end
+    if top + 3 <= bottom then
+        writeAt(
+            target,
+            2,
+            top + 3,
+            "PIN " .. (account.pinSet and "SET" or "NOT SET")
+                .. "  //  PUBLIC NAME "
+                .. (account.leaderboardAnonymous and "ANONYMOUS" or "VISIBLE"),
+            colors.lightGray,
+            colors.black,
+            width - 3
+        )
+    end
+    if achievements and top + 4 <= bottom then
+        writeAt(
+            target,
+            2,
+            top + 4,
+            "SHOWCASE TITLE  " .. tostring(achievements.selectedTitle or "NONE"),
+            colors.yellow,
+            colors.black,
+            width - 3
+        )
+    end
+    local firstY = math.max(top + 5, bottom - 3)
+    local half = math.floor(width / 2)
+    button(target, display, "quick_login", 2, firstY, half - 1, firstY + 1, "NEW QUICK CODE", colors.yellow, isPlayable())
+    button(target, display, "community_code", half + 1, firstY, width - 1, firstY + 1, "NEW ACCESS CODE", colors.orange, isPlayable())
+    button(target, display, "pin_begin", 2, firstY + 2, math.floor(width / 3), bottom, "SET PIN", colors.cyan, isPlayable())
+    button(target, display, "privacy", math.floor(width / 3) + 2, firstY + 2, math.floor(width * 2 / 3), bottom, "PRIVACY", colors.purple, isPlayable())
+    button(target, display, "title_next", math.floor(width * 2 / 3) + 2, firstY + 2, width - 1, bottom, "NEXT TITLE", colors.blue, isPlayable())
     finishScreen(target, display, width, height)
 end
 
@@ -1067,6 +1445,7 @@ local function drawStats(target, display)
         { "ACCOUNT", account.id or "PENDING" },
         { "COMPUTER", "#" .. tostring(os.getComputerID()) },
         { "RANK", account.rank },
+        { "PRESTIGE", tostring(account.prestigeCount or 0) .. "  x" .. string.format("%.2f", account.prestigeMultiplier or 1) },
         { "CURRENT DATA", common.formatNumber(account.data) },
         { "LIFETIME DATA", common.formatNumber(account.lifetimeData) },
         { "TOTAL CLICKS", common.formatNumber(account.totalClicks) },
@@ -1077,6 +1456,9 @@ local function drawStats(target, display)
         { "CORE OUTPUT", common.formatNumber(account.coreRate) .. "/s" },
         { "OVERCLOCK", "x" .. tostring(account.overclockMultiplier) },
         { "CORE DISCOUNT", tostring(math.floor(((account.fabricationDiscount or 0) * 100) + 0.5)) .. "%" },
+        { "NETWORK WORTH", common.formatNumber(account.networkWorth or 0) },
+        { "ACHIEVEMENTS", common.formatNumber(account.achievementPoints or 0) .. " PTS" },
+        { "TASK STREAK", tostring(account.taskStreak or 0) },
     }
     for index, row in ipairs(lines) do
         local y = top + index - 1
@@ -1153,8 +1535,12 @@ local function drawRole(target, display, role)
         drawCores(target, display)
     elseif page == "power" then
         drawPower(target, display)
+    elseif page == "progress" then
+        drawProgress(target, display)
     elseif page == "rank" then
         drawLeaderboard(target, display)
+    elseif page == "access" then
+        drawAccess(target, display)
     elseif page == "net" then
         drawNetwork(target, display)
     else
@@ -1399,12 +1785,23 @@ local function installUpdate()
     end
 end
 
+local function flushHackQueue()
+    if queuedHackClicks < 1 or not isPlayable() or pendingCount >= 32 then
+        return
+    end
+    local count = math.min(100000, queuedHackClicks)
+    local requestId = send("hack_batch", { count = count })
+    if requestId then
+        queuedHackClicks = queuedHackClicks - count
+    end
+end
+
 local function performAction(key, payload)
     if key == "page" then
         page = payload
     elseif key == "click" then
         if isPlayable() then
-            send("click", {})
+            queuedHackClicks = math.min(9000000000000000, queuedHackClicks + 1)
         end
     elseif key == "buy_core" then
         if isPlayable() then
@@ -1420,6 +1817,70 @@ local function performAction(key, payload)
         if connected and account then
             send("create_transfer", {})
         end
+    elseif key == "prestige" then
+        if isPlayable() and account and account.canPrestige then
+            if prestigeConfirmUntil and os.clock() < prestigeConfirmUntil then
+                prestigeConfirmUntil = nil
+                send("prestige", {})
+            else
+                prestigeConfirmUntil = os.clock() + 6
+                showBanner(
+                    "REBOOT PREVIEW",
+                    "RESETS DATA, CORES, AND UPGRADES. KEEPS ID, LIFETIME, TITLES, AND +" ..
+                        tostring(math.floor(((account.prestigeMultiplier or 1.25) - 0.75) * 100)) .. "% BONUS.",
+                    colors.magenta,
+                    6
+                )
+            end
+        end
+    elseif key == "quick_login" then
+        if isPlayable() then
+            send("create_quick_login", {})
+        end
+    elseif key == "community_code" then
+        if isPlayable() then
+            send("regenerate_community_code", {})
+        end
+    elseif key == "pin_begin" then
+        pinEntry = ""
+    elseif key == "pin_digit" then
+        if pinEntry ~= nil and #pinEntry < 6 then
+            pinEntry = pinEntry .. tostring(payload)
+        end
+    elseif key == "pin_back" then
+        if pinEntry ~= nil then
+            pinEntry = pinEntry:sub(1, -2)
+        end
+    elseif key == "pin_cancel" then
+        pinEntry = nil
+    elseif key == "pin_save" then
+        if pinEntry and #pinEntry == 6 then
+            send("set_pin", { pin = pinEntry })
+        end
+    elseif key == "privacy" then
+        if isPlayable() then
+            send("toggle_privacy", {})
+        end
+    elseif key == "title_next" then
+        local titles = achievements and achievements.titles or {}
+        if #titles > 0 then
+            local current = 0
+            for index, title in ipairs(titles) do
+                if title == achievements.selectedTitle then
+                    current = index
+                    break
+                end
+            end
+            send("set_title", { title = titles[(current % #titles) + 1] })
+        else
+            showBanner("NO TITLES YET", "UNLOCK ACHIEVEMENTS TO EARN SHOWCASE TITLES", colors.gray, 4)
+        end
+    elseif key == "rank_prev" then
+        local count = math.max(1, #leaderboardCategories)
+        leaderboardCategoryIndex = ((leaderboardCategoryIndex - 2) % count) + 1
+    elseif key == "rank_next" then
+        local count = math.max(1, #leaderboardCategories)
+        leaderboardCategoryIndex = (leaderboardCategoryIndex % count) + 1
     elseif key == "upgrade_category" then
         upgradeCategory = payload
         upgradePage = 1
@@ -1498,6 +1959,7 @@ while running do
         heartbeat()
         heartbeatTimer = os.startTimer(2)
     elseif event[1] == "timer" and event[2] == renderTimer then
+        flushHackQueue()
         renderAll()
         renderTimer = os.startTimer(0.25)
     elseif event[1] == "monitor_touch" then
@@ -1505,6 +1967,15 @@ while running do
         renderAll()
     elseif event[1] == "mouse_click" then
         handleTouch("__terminal", event[3], event[4])
+        renderAll()
+    elseif event[1] == "char" and pinEntry ~= nil then
+        local digit = tostring(event[2] or ""):match("%d")
+        if digit and #pinEntry < 6 then
+            pinEntry = pinEntry .. digit
+        end
+        renderAll()
+    elseif event[1] == "paste" and pinEntry ~= nil then
+        pinEntry = (pinEntry .. tostring(event[2] or ""):gsub("%D", "")):sub(1, 6)
         renderAll()
     elseif event[1] == "key" then
         local key = event[2]
@@ -1515,10 +1986,20 @@ while running do
         elseif key == keys.three then
             page = "power"
         elseif key == keys.four then
-            page = "rank"
+            page = "progress"
         elseif key == keys.five then
+            page = "rank"
+        elseif key == keys.six then
+            page = "access"
+        elseif key == keys.seven then
             page = "net"
-        elseif key == keys.space or key == keys.enter then
+        elseif key == keys.backspace and pinEntry ~= nil then
+            pinEntry = pinEntry:sub(1, -2)
+        elseif key == keys.enter and pinEntry ~= nil then
+            if #pinEntry == 6 then
+                performAction("pin_save")
+            end
+        elseif key == keys.space or (key == keys.enter and pinEntry == nil) then
             performAction("click")
         elseif key == keys.r then
             performAction("reconnect")

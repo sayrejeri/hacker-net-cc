@@ -6,8 +6,10 @@ local realShell = shell
 
 local downloadedBody = "-- test installer"
 local writtenBody
+local writtenPath
 local deletedPath
 local runArguments
+local updateMount
 
 local common = {
     INSTALLER_URL = "https://example.invalid/install.lua",
@@ -15,13 +17,22 @@ local common = {
     now = function()
         return 123
     end,
+    loadConfig = function()
+        return {}
+    end,
 }
 
 dofile = function(path)
     if path == "/hacker_net/lib/common.lua" then
         return common
+    elseif path == "/hacker_net/lib/storage.lua" then
+        return {
+            bestUpdateMount = function()
+                return updateMount
+            end,
+        }
     elseif path == "/hacker_net/version.lua" then
-        return { version = "0.2.2" }
+        return { version = "0.6.0" }
     end
     return realDofile(path)
 end
@@ -38,10 +49,18 @@ http = {
 }
 
 fs = {
+    combine = function(left, right)
+        return left .. "/" .. right
+    end,
+    getDir = function(path)
+        return path:match("^(.*)/[^/]+$") or ""
+    end,
+    makeDir = function() end,
     open = function(path, mode)
-        if path ~= "/hacker_net/.updater.lua" or mode ~= "w" then
+        if mode ~= "w" then
             return nil
         end
+        writtenPath = path
         return {
             write = function(contents)
                 writtenBody = contents
@@ -50,7 +69,7 @@ fs = {
         }
     end,
     exists = function(path)
-        return path == "/hacker_net/.updater.lua"
+        return path == writtenPath
     end,
     delete = function(path)
         deletedPath = path
@@ -81,6 +100,17 @@ assert(runArguments.path == "/hacker_net/.updater.lua", "wrong updater path")
 assert(runArguments.role == "client", "role was not forwarded")
 assert(runArguments.updateFlag == "--update", "update flag was not forwarded")
 assert(deletedPath == "/hacker_net/.updater.lua", "temporary updater was not deleted")
+
+writtenBody = nil
+writtenPath = nil
+deletedPath = nil
+runArguments = nil
+updateMount = "disk"
+local externalOk, externalError = updater.install("client")
+assert(externalOk, externalError or "updater should use external update storage")
+assert(writtenPath == "disk/hacker_net_update/updater.lua", "updater did not use the selected UPDATE disk")
+assert(runArguments.path == writtenPath, "external updater path was not executed")
+assert(deletedPath == writtenPath, "external temporary updater was not deleted")
 
 dofile = realDofile
 http = realHttp

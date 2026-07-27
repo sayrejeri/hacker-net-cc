@@ -1,6 +1,7 @@
 local common = dofile("/hacker_net/lib/common.lua")
 local display = dofile("/hacker_net/lib/display.lua")
 local economy = dofile("/hacker_net/game/economy.lua")
+local progression = dofile("/hacker_net/game/progression.lua")
 local security = dofile("/hacker_net/lib/security.lua")
 local storage = dofile("/hacker_net/lib/storage.lua")
 local updater = dofile("/hacker_net/lib/updater.lua")
@@ -96,17 +97,17 @@ end
 
 showLoading("VERIFYING BACKUP DRIVES", 20)
 
-if config.requireBackupDisk and #storage.backupMounts() == 0 then
-    printError("A backup floppy labeled " .. storage.BACKUP_LABEL .. " is required.")
+if config.requireBackupDisk and #storage.backupMounts(config) == 0 then
+    printError("At least one writable BACKUP disk is required.")
     print("Insert one and restart, or change the host configuration.")
     return
 end
 
 showLoading("LOADING ACCOUNTS", 45)
-local state, loadedFrom = storage.load()
+local state, loadedFrom = storage.load(config)
 if not state then
     state = {
-        schema = 3,
+        schema = 4,
         saveCounter = 0,
         nextAccountId = 1,
         accounts = {},
@@ -118,6 +119,8 @@ if not state then
 end
 
 state = security.normalizeState(state)
+state = progression.normalizeState(state)
+progression.configurePeriods(state, config)
 state.nextAccountId = tonumber(state.nextAccountId) or 1
 state.paused = state.paused == true
 state.totalGenerated = tonumber(state.totalGenerated) or 0
@@ -147,6 +150,7 @@ for id, account in pairs(state.accounts) do
     account.computerId = tonumber(account.computerId) or tonumber(id)
     economy.normalizeAccount(account)
     security.normalizeAccount(account, id)
+    progression.normalizeAccount(account, state)
 end
 if configChangedForSecurity then
     local configSaved, configSaveError = common.saveConfig(config)
@@ -168,13 +172,19 @@ showLoading("STARTING DATA CORES", 100)
 
 local nativeTerm = term.current()
 local activeClients = {}
+local communitySessions = {}
+local pendingCommunityConfirmations = {}
+local activePlayEndpoints = {}
+local communityLoginFailures = {}
 local sessionTokens = {}
 local pendingClicks = {}
-local rateLimits = {}
+local personalLeaderboardSentAt = {}
+local communityLeaderboardSentAt = {}
 local hitboxes = {}
 local monitorRuntime = {}
 local displayMonitors = {}
 local startedAt = os.clock()
+local clockUnsaved = 0
 local sessionId = tostring(os.getComputerID()) .. ":" .. tostring(common.now())
 local running = true
 local rebootAfterExit = false
@@ -189,7 +199,11 @@ local selectedCoreIndex = 1
 local selectedUpgradeIndex = 1
 local securityPage = 1
 local lastInviteCode
+local lastCommunityAdminCode
+local lastCommunityAdminCodeAccountId
 local displayPage = 1
+local storagePage = 1
+local kioskPage = 1
 local confirmation
 local textInput
 local activityLog = {}
@@ -197,15 +211,16 @@ local backupStatusCache = {}
 local backupStatusCheckedAt = -100
 local lastSaveStatus = {
     primary = "not saved yet",
-    mirrored = #storage.backupMounts(),
+    mirrored = #storage.backupMounts(config),
     mirrorErrors = {},
 }
 
-local HOST_PAGE_ORDER = { "overview", "players", "security", "storage", "displays", "system" }
+local HOST_PAGE_ORDER = { "overview", "players", "security", "kiosks", "storage", "displays", "system" }
 local HOST_PAGE_LABELS = {
     overview = "HOME",
     players = "PLAYERS",
     security = "SECURITY",
+    kiosks = "KIOSKS",
     storage = "STORAGE",
     displays = "DISPLAYS",
     system = "SYSTEM",
@@ -226,7 +241,7 @@ addActivity("Host started from " .. tostring(loadedFrom), colors.lime)
 
 local function backupStatuses(force)
     if force or os.clock() - backupStatusCheckedAt >= 10 then
-        local ok, statuses = pcall(storage.backupStatus)
+        local ok, statuses = pcall(storage.backupStatus, config)
         if ok and type(statuses) == "table" then
             backupStatusCache = statuses
         else
@@ -266,8 +281,14 @@ end
 
 local function queuedClickCount()
     local count = 0
-    for _, requests in pairs(pendingClicks) do
-        count = count + #requests
+    for _, queue in pairs(pendingClicks) do
+        if type(queue) == "table" and type(queue.entries) == "table" then
+            for _, entry in ipairs(queue.entries) do
+                count = count + math.max(0, math.floor(tonumber(entry.count) or 0))
+            end
+        else
+            count = count + #(queue or {})
+        end
     end
     return count
 end
@@ -332,15 +353,44 @@ local function makeServerSnapshot()
         activeClients = activeClientCount(),
         accounts = accountCount(),
         saveCounter = state.saveCounter or 0,
-        backupDisks = #storage.backupMounts(),
+        backupDisks = #storage.backupMounts(config),
         totalGenerated = state.totalGenerated,
         hostFingerprint = hostFingerprint,
         joinApproval = config.requireJoinApproval ~= false,
+        networkDay = state.periods and state.periods.day or 0,
+        networkWeek = state.periods and state.periods.week or 0,
+        season = state.periods and state.periods.season or 0,
+        communityTerminals = state.communityTerminals and (function()
+            local count = 0
+            for _, terminal in pairs(state.communityTerminals) do
+                if terminal.status == "active" then
+                    count = count + 1
+                end
+            end
+            return count
+        end)() or 0,
     }
 end
 
 local function sendPacket(recipient, kind, payload, requestId)
     return rednet.send(recipient, common.packet(kind, payload, requestId, sessionTokens[recipient]), common.PROTOCOL)
+end
+
+local publicLeaderboards
+local publicLeaderboardCategories
+local publicLeaderboardPlacement
+
+local function placementSnapshot(account)
+    local output = {}
+    for _, categoryId in ipairs(publicLeaderboardCategories()) do
+        if progression.category(categoryId) then
+            output[categoryId] = publicLeaderboardPlacement(
+                categoryId,
+                account.id
+            )
+        end
+    end
+    return output
 end
 
 local function sendSnapshot(recipient, requestId, notice, details, confirmedRequestIds, authentication)
@@ -351,9 +401,20 @@ local function sendSnapshot(recipient, requestId, notice, details, confirmedRequ
             server = makeServerSnapshot(),
         }, requestId)
     end
+    local includeLeaderboards = authentication ~= nil
+        or not personalLeaderboardSentAt[recipient]
+        or os.clock() - personalLeaderboardSentAt[recipient] >= 5
+    if includeLeaderboards then
+        personalLeaderboardSentAt[recipient] = os.clock()
+    end
     return sendPacket(recipient, "snapshot", {
         account = economy.snapshot(account),
         leaderboard = economy.leaderboard(state.accounts, 10),
+        leaderboards = includeLeaderboards and publicLeaderboards() or nil,
+        leaderboardCategories = includeLeaderboards and publicLeaderboardCategories() or nil,
+        placements = includeLeaderboards and placementSnapshot(account) or nil,
+        task = progression.taskSnapshot(account, state),
+        achievements = progression.achievementSnapshot(account),
         server = makeServerSnapshot(),
         notice = notice,
         details = details,
@@ -375,11 +436,248 @@ local function sendError(recipient, requestId, message, details)
     }, requestId)
 end
 
+publicLeaderboardCategories = function()
+    local output = progression.publicCategories(config)
+    if #(state.leaderboardHistory or {}) > 0 then
+        output[#output + 1] = "previous_winners"
+    end
+    if #(state.hallOfFame or {}) > 0 then
+        output[#output + 1] = "hall_of_fame"
+    end
+    return output
+end
+
+local leaderboardCacheSaveCounter
+local leaderboardPublicCache
+local leaderboardFullCache
+
+local function rebuildLeaderboardCache()
+    local saveCounter = tonumber(state.saveCounter) or 0
+    if leaderboardCacheSaveCounter == saveCounter
+        and leaderboardPublicCache
+        and leaderboardFullCache then
+        return
+    end
+    leaderboardPublicCache = {}
+    leaderboardFullCache = {}
+    for _, categoryId in ipairs(progression.publicCategories(config)) do
+        local full = progression.board(
+            state,
+            state.accounts,
+            economy,
+            categoryId,
+            1000000
+        )
+        leaderboardFullCache[categoryId] = full
+        leaderboardPublicCache[categoryId] = {}
+        for index = 1, math.min(10, #full) do
+            leaderboardPublicCache[categoryId][index] = full[index]
+        end
+    end
+    leaderboardPublicCache.previous_winners = {}
+    for index = #(state.leaderboardHistory or {}), 1, -1 do
+        local history = state.leaderboardHistory[index]
+        local winner = history.winners and history.winners[1]
+        if winner then
+            leaderboardPublicCache.previous_winners[
+                #leaderboardPublicCache.previous_winners + 1
+            ] = {
+                rank = #leaderboardPublicCache.previous_winners + 1,
+                id = winner.id,
+                name = tostring(winner.name) .. " [" .. tostring(history.category):gsub("_", " "):upper() .. "]",
+                value = winner.value,
+                movement = 0,
+            }
+        end
+        if #leaderboardPublicCache.previous_winners >= 10 then
+            break
+        end
+    end
+    leaderboardPublicCache.hall_of_fame = {}
+    for index = #(state.hallOfFame or {}), 1, -1 do
+        local entry = state.hallOfFame[index]
+        leaderboardPublicCache.hall_of_fame[
+            #leaderboardPublicCache.hall_of_fame + 1
+        ] = {
+            rank = #leaderboardPublicCache.hall_of_fame + 1,
+            id = entry.accountId,
+            name = tostring(entry.name) .. " [" .. tostring(entry.period):upper() .. "]",
+            value = entry.value,
+            movement = 0,
+        }
+        if #leaderboardPublicCache.hall_of_fame >= 10 then
+            break
+        end
+    end
+    leaderboardCacheSaveCounter = saveCounter
+end
+
+publicLeaderboards = function()
+    rebuildLeaderboardCache()
+    return leaderboardPublicCache
+end
+
+publicLeaderboardPlacement = function(categoryId, accountId)
+    rebuildLeaderboardCache()
+    for _, row in ipairs(leaderboardFullCache[categoryId] or {}) do
+        if tostring(row.id) == tostring(accountId) then
+            return row
+        end
+    end
+end
+
+local function communityPacket(recipient, kind, payload, requestId, token)
+    return rednet.send(
+        recipient,
+        common.packet(kind, payload, requestId, token),
+        common.PROTOCOL
+    )
+end
+
+local function communityTerminal(senderId)
+    return state.communityTerminals and state.communityTerminals[tostring(senderId)]
+end
+
+local function sendCommunityPublic(recipient, requestId, notice, details)
+    local terminal = communityTerminal(recipient)
+    return communityPacket(recipient, "community_public", {
+        terminal = terminal and {
+            computerId = terminal.computerId,
+            name = terminal.name,
+            status = terminal.status,
+        } or nil,
+        server = makeServerSnapshot(),
+        leaderboards = publicLeaderboards(),
+        leaderboardCategories = publicLeaderboardCategories(),
+        hallOfFame = state.hallOfFame,
+        notice = notice,
+        details = details,
+    }, requestId)
+end
+
+local function communityAccount(senderId)
+    local session = communitySessions[senderId]
+    if not session then
+        return nil
+    end
+    return security.findAccount(state, session.accountId), session
+end
+
+local function sendCommunitySnapshot(
+    recipient,
+    requestId,
+    notice,
+    details,
+    confirmedRequestIds,
+    forceLeaderboards
+)
+    local account, session = communityAccount(recipient)
+    if not account or not session then
+        return sendCommunityPublic(recipient, requestId, "Session ended", {
+            code = "community_logged_out",
+        })
+    end
+    local includeLeaderboards = forceLeaderboards == true
+        or not communityLeaderboardSentAt[recipient]
+        or os.clock() - communityLeaderboardSentAt[recipient] >= 5
+    if includeLeaderboards then
+        communityLeaderboardSentAt[recipient] = os.clock()
+    end
+    return communityPacket(recipient, "community_snapshot", {
+        account = economy.snapshot(account),
+        server = makeServerSnapshot(),
+        leaderboards = includeLeaderboards and publicLeaderboards() or nil,
+        leaderboardCategories = includeLeaderboards and publicLeaderboardCategories() or nil,
+        placements = includeLeaderboards and placementSnapshot(account) or nil,
+        task = progression.taskSnapshot(account, state),
+        achievements = progression.achievementSnapshot(account),
+        notice = notice,
+        details = details,
+        confirmedRequestIds = confirmedRequestIds,
+        sessionToken = session.token,
+        expiresAt = session.expiresAt,
+    }, requestId, session.token)
+end
+
+local function closeCommunitySession(senderId, reason)
+    local session = communitySessions[senderId]
+    if not session then
+        return
+    end
+    if activePlayEndpoints[session.accountId]
+        and activePlayEndpoints[session.accountId].senderId == senderId
+        and activePlayEndpoints[session.accountId].type == "community" then
+        activePlayEndpoints[session.accountId] = nil
+    end
+    communitySessions[senderId] = nil
+    communityLeaderboardSentAt[senderId] = nil
+    pendingClicks["community:" .. tostring(senderId)] = nil
+    local terminal = communityTerminal(senderId)
+    if terminal then
+        terminal.sessionAccountId = nil
+    end
+    if reason then
+        communityPacket(senderId, "community_logout", {
+            message = tostring(reason),
+            server = makeServerSnapshot(),
+        })
+    end
+end
+
+local function endpointAllowed(account, senderId, endpointType)
+    local current = activePlayEndpoints[account.id]
+    if not current then
+        activePlayEndpoints[account.id] = {
+            senderId = senderId,
+            type = endpointType,
+            claimedAt = os.clock(),
+        }
+        return true
+    end
+    return current.senderId == senderId and current.type == endpointType
+end
+
+local function queueClickBatch(account, senderId, endpointType, requestId, count)
+    if not requestId or requestId == "" then
+        return false, "Missing request ID", {
+            code = "missing_request_id",
+        }
+    end
+    count = math.floor(tonumber(count) or 0)
+    if count < 1 then
+        return false, "Hack batch was empty", {
+            code = "invalid_hack_batch",
+        }
+    end
+    count = math.min(100000, count)
+    if not endpointAllowed(account, senderId, endpointType) then
+        return false, "This account is active on another terminal", {
+            code = "account_active_elsewhere",
+        }
+    end
+    local key = endpointType .. ":" .. tostring(senderId)
+    local queue = pendingClicks[key]
+    if not queue then
+        queue = {
+            accountId = account.id,
+            recipient = senderId,
+            endpointType = endpointType,
+            entries = {},
+        }
+        pendingClicks[key] = queue
+    end
+    queue.entries[#queue.entries + 1] = {
+        requestId = requestId,
+        count = count,
+    }
+    return true
+end
+
 local function persist(mirrorNow)
-    if config.requireBackupDisk and #storage.backupMounts() == 0 then
+    if config.requireBackupDisk and #storage.backupMounts(config) == 0 then
         return false, "Required backup disk is missing"
     end
-    local saved, result = storage.save(state, mirrorNow == true)
+    local saved, result = storage.save(state, mirrorNow == true, config)
     if saved then
         lastSaveStatus = result
         return true
@@ -434,6 +732,21 @@ local function mutate(recipient, requestId, mutation, purchaseType, itemId)
     end
     if purchaseType then
         security.recordPurchase(account, purchaseType, itemId, details)
+        local task = progression.recordPurchase(
+            account,
+            state,
+            purchaseType,
+            details and details.quantity or 1
+        )
+        if task then
+            details = type(details) == "table" and details or {}
+            details.taskCompleted = task
+        end
+    end
+    local achievements = progression.evaluateAchievements(account, common.now())
+    if #achievements > 0 then
+        details = type(details) == "table" and details or {}
+        details.achievements = achievements
     end
     rememberRequest(account, requestId)
 
@@ -450,17 +763,6 @@ local function mutate(recipient, requestId, mutation, purchaseType, itemId)
     statusMessage = notice or "Transaction saved"
     addActivity(account.displayName .. ": " .. statusMessage, colors.lime)
     sendSnapshot(recipient, requestId, notice, details)
-end
-
-local function clickAllowed(senderId)
-    local now = os.clock()
-    local entry = rateLimits[senderId]
-    if not entry or now - entry.startedAt >= 1 then
-        rateLimits[senderId] = { startedAt = now, count = 1 }
-        return true
-    end
-    entry.count = entry.count + 1
-    return entry.count <= (tonumber(config.maxClicksPerSecond) or 15)
 end
 
 local function register(senderId, requestedName, method)
@@ -480,6 +782,7 @@ local function register(senderId, requestedName, method)
         senderId
     )
     security.normalizeAccount(state.accounts[key], senderId)
+    progression.normalizeAccount(state.accounts[key], state)
     security.recordAudit(
         state,
         "account_registered",
@@ -497,6 +800,48 @@ local function register(senderId, requestedName, method)
     statusMessage = "Registered " .. state.accounts[key].displayName
     addActivity(statusMessage .. " (#" .. tostring(senderId) .. ")", colors.lime)
     return true
+end
+
+local function registerCommunityAccount(senderId, requestedName, method)
+    local before = common.deepCopy(state)
+    local accountId = ("HN-%06d"):format(state.nextAccountId)
+    state.nextAccountId = state.nextAccountId + 1
+    local account = economy.newAccount(
+        accountId,
+        uniqueDisplayName(requestedName, senderId),
+        common.now(),
+        nil
+    )
+    account.computerId = nil
+    account.computerHistory = {}
+    account.communityOnly = true
+    economy.normalizeAccount(account)
+    security.normalizeAccount(account, accountId)
+    progression.normalizeAccount(account, state)
+    state.accounts[accountId] = account
+    local accessCode, codeError = security.issueCommunityCode(
+        state,
+        account,
+        state.hostSecret,
+        common.now()
+    )
+    if not accessCode then
+        state = before
+        return nil, nil, codeError
+    end
+    security.recordAudit(
+        state,
+        "community_account_registered",
+        account,
+        "terminal #" .. tostring(senderId) .. " via " .. tostring(method or "host approval")
+    )
+    local saved, saveError = persist(true)
+    if not saved then
+        state = before
+        return nil, nil, saveError
+    end
+    addActivity("Community account " .. account.displayName .. " created", colors.lime)
+    return account, accessCode
 end
 
 local function rejectAccess(senderId, requestId, account)
@@ -545,7 +890,7 @@ local function applyRequestedTransfer(senderId, transfer, method)
         })
         sessionTokens[oldComputerId] = nil
         activeClients[oldComputerId] = nil
-        pendingClicks[oldComputerId] = nil
+        pendingClicks["personal:" .. tostring(oldComputerId)] = nil
     end
     addActivity(
         account.displayName .. " transferred #" .. tostring(oldComputerId) .. " -> #" .. tostring(senderId),
@@ -740,6 +1085,13 @@ local function handleHello(senderId, message)
     if wasKnown then
         addActivity(account.displayName .. " connected", colors.cyan)
     end
+    if not activePlayEndpoints[account.id] then
+        activePlayEndpoints[account.id] = {
+            senderId = senderId,
+            type = "personal",
+            claimedAt = os.clock(),
+        }
+    end
     sendSnapshot(
         senderId,
         message.requestId,
@@ -750,8 +1102,503 @@ local function handleHello(senderId, message)
     )
 end
 
+local function sendCommunityError(recipient, requestId, message, details)
+    return communityPacket(recipient, "community_error", {
+        message = tostring(message or "Request rejected"),
+        details = details,
+        server = makeServerSnapshot(),
+    }, requestId)
+end
+
+local function communityLoginAllowed(senderId)
+    local now = os.clock()
+    local entry = communityLoginFailures[senderId]
+    if not entry then
+        return true
+    end
+    if entry.blockedUntil and now < entry.blockedUntil then
+        return false, math.ceil(entry.blockedUntil - now)
+    end
+    if now - entry.startedAt >= 60 then
+        communityLoginFailures[senderId] = nil
+    end
+    return true
+end
+
+local function recordCommunityLoginFailure(senderId)
+    local now = os.clock()
+    local entry = communityLoginFailures[senderId]
+    if not entry or now - entry.startedAt >= 60 then
+        entry = {
+            startedAt = now,
+            count = 0,
+        }
+        communityLoginFailures[senderId] = entry
+    end
+    entry.count = entry.count + 1
+    if entry.count >= 5 then
+        entry.blockedUntil = now + 60
+    end
+end
+
+local function startCommunitySession(senderId, requestId, account, notice)
+    if account.accessStatus ~= "active" then
+        sendCommunityError(
+            senderId,
+            requestId,
+            account.accessStatus == "banned" and "Account is banned" or "Account is suspended",
+            {
+                code = account.accessStatus == "banned"
+                    and "account_banned" or "account_suspended",
+                reason = account.accessReason,
+            }
+        )
+        return false
+    end
+    local terminal = communityTerminal(senderId)
+    if not terminal or terminal.status ~= "active" then
+        sendCommunityError(senderId, requestId, "Community terminal is not approved", {
+            code = "community_terminal_pending",
+        })
+        return false
+    end
+
+    local previous = activePlayEndpoints[account.id]
+    if previous and (previous.senderId ~= senderId or previous.type ~= "community") then
+        if previous.type == "personal" then
+            sendError(previous.senderId, nil, "Account opened on a Community Terminal", {
+                code = "account_active_elsewhere",
+            })
+            pendingClicks["personal:" .. tostring(previous.senderId)] = nil
+        elseif previous.type == "community" then
+            closeCommunitySession(previous.senderId, "Account opened at another Community Terminal")
+        end
+    end
+
+    local nonce = common.randomToken(16)
+    local token = security.issueSession(state.hostSecret, account.id, senderId, "community|" .. nonce)
+    communitySessions[senderId] = {
+        accountId = account.id,
+        token = token,
+        startedAt = common.now(),
+        lastActivity = common.now(),
+        expiresAt = common.now() + security.COMMUNITY_IDLE_MS,
+    }
+    terminal.sessionAccountId = account.id
+    terminal.lastSeenAt = common.now()
+    activePlayEndpoints[account.id] = {
+        senderId = senderId,
+        type = "community",
+        claimedAt = os.clock(),
+    }
+    communityLoginFailures[senderId] = nil
+    pendingCommunityConfirmations[senderId] = nil
+    addActivity(account.displayName .. " logged in at " .. terminal.name, colors.cyan)
+    sendCommunitySnapshot(
+        senderId,
+        requestId,
+        notice or "Community session opened",
+        nil,
+        nil,
+        true
+    )
+    return true
+end
+
+local function communityMutate(senderId, requestId, mutation, purchaseType, itemId)
+    local account = communityAccount(senderId)
+    if not account then
+        sendCommunityError(senderId, requestId, "Log in before making this request", {
+            code = "community_login_required",
+        })
+        return
+    end
+    if state.paused then
+        sendCommunityError(senderId, requestId, "Hacker Net is paused by the host")
+        return
+    end
+    if not requestId or requestId == "" then
+        sendCommunityError(senderId, requestId, "Missing request ID")
+        return
+    end
+    if hasSeenRequest(account, requestId) then
+        sendCommunitySnapshot(senderId, requestId, "Request already confirmed")
+        return
+    end
+    local before = common.deepCopy(state)
+    local ok, notice, details = mutation(account)
+    if not ok then
+        sendCommunityError(senderId, requestId, notice or "Request rejected", details)
+        return
+    end
+    if purchaseType then
+        security.recordPurchase(account, purchaseType, itemId, details)
+        local task = progression.recordPurchase(
+            account,
+            state,
+            purchaseType,
+            details and details.quantity or 1
+        )
+        if task then
+            details = type(details) == "table" and details or {}
+            details.taskCompleted = task
+        end
+    end
+    local achievements = progression.evaluateAchievements(account, common.now())
+    if #achievements > 0 then
+        details = type(details) == "table" and details or {}
+        details.achievements = achievements
+    end
+    rememberRequest(account, requestId)
+    local saved, saveError = persist(true)
+    if not saved then
+        state = before
+        state.paused = true
+        statusMessage = "SAVE FAILURE - GAME PAUSED"
+        sendCommunityError(
+            senderId,
+            requestId,
+            "Save failed; no changes were applied: " .. tostring(saveError)
+        )
+        return
+    end
+    addActivity(account.displayName .. ": " .. tostring(notice), colors.lime)
+    sendCommunitySnapshot(senderId, requestId, notice, details)
+end
+
+local function handleCommunityHello(senderId, message)
+    local key = tostring(senderId)
+    local payload = message.payload or {}
+    local denied = state.deniedTerminals[key]
+    if denied then
+        sendCommunityError(senderId, message.requestId, "This terminal was denied by the host", {
+            code = "community_terminal_denied",
+            reason = denied.reason,
+        })
+        return
+    end
+
+    local terminal = communityTerminal(senderId)
+    if terminal and terminal.status == "revoked" then
+        sendCommunityError(senderId, message.requestId, "This Community Terminal was revoked", {
+            code = "community_terminal_revoked",
+        })
+        return
+    end
+    if not terminal then
+        local accessCode = security.normalizeCode(payload.accessCode)
+        local approved = false
+        local before = common.deepCopy(state)
+        if accessCode:sub(1, 5) == "JOIN-" then
+            local inviteOk, inviteError = security.consumeInvite(state, accessCode, common.now())
+            if not inviteOk then
+                sendCommunityError(senderId, message.requestId, inviteError, {
+                    code = "invite_invalid",
+                })
+                return
+            end
+            terminal = security.approveCommunityTerminal(
+                state,
+                senderId,
+                payload.terminalName,
+                common.now()
+            )
+            approved = true
+        elseif config.requireJoinApproval == false then
+            terminal = security.approveCommunityTerminal(
+                state,
+                senderId,
+                payload.terminalName,
+                common.now()
+            )
+            approved = true
+        else
+            local _, created = security.queueCommunityTerminal(
+                state,
+                senderId,
+                payload.terminalName,
+                common.now()
+            )
+            if created then
+                addActivity("Community Terminal #" .. tostring(senderId) .. " requests approval", colors.orange)
+            end
+        end
+        if approved then
+            security.recordAudit(
+                state,
+                "community_terminal_approved",
+                nil,
+                tostring(terminal.name) .. " #" .. tostring(senderId)
+                    .. (accessCode:sub(1, 5) == "JOIN-" and " via invite" or " via open registration")
+            )
+        end
+        local saved, saveError = persist(true)
+        if not saved then
+            state = before
+            sendCommunityError(senderId, message.requestId, "Could not save terminal request: " .. tostring(saveError), {
+                code = "community_terminal_save_failed",
+            })
+            return
+        end
+        if approved then
+            addActivity("Community Terminal #" .. tostring(senderId) .. " approved", colors.lime)
+        else
+            sendCommunityError(senderId, message.requestId, "Waiting for host approval", {
+                code = "community_terminal_pending",
+                computerId = senderId,
+            })
+            return
+        end
+    end
+
+    terminal.lastSeenAt = common.now()
+    local session = communitySessions[senderId]
+    if session and common.now() < session.expiresAt then
+        sendCommunitySnapshot(senderId, message.requestId)
+    else
+        if session then
+            closeCommunitySession(senderId)
+        end
+        local request = state.communityAccountRequests[key]
+        sendCommunityPublic(senderId, message.requestId, "Community Terminal ready", {
+            registrationApproved = request and request.approved == true,
+        })
+    end
+end
+
+local function handleCommunityCreate(senderId, message)
+    local terminal = communityTerminal(senderId)
+    if not terminal or terminal.status ~= "active" then
+        sendCommunityError(senderId, message.requestId, "Community terminal is not approved", {
+            code = "community_terminal_pending",
+        })
+        return
+    end
+    local payload = message.payload or {}
+    local key = tostring(senderId)
+    local request = state.communityAccountRequests[key]
+    local accessCode = security.normalizeCode(payload.accessCode)
+    local allowed = config.requireJoinApproval == false or (request and request.approved == true)
+    local method = allowed and (request and "host approval" or "open registration") or nil
+    local before = common.deepCopy(state)
+    if not allowed and accessCode:sub(1, 5) == "JOIN-" then
+        local inviteOk, inviteError = security.consumeInvite(state, accessCode, common.now())
+        if not inviteOk then
+            sendCommunityError(senderId, message.requestId, inviteError, {
+                code = "invite_invalid",
+            })
+            return
+        end
+        allowed = true
+        method = "one-use invite"
+    end
+    if not allowed then
+        local created = request == nil
+        state.communityAccountRequests[key] = request or {
+            terminalId = senderId,
+            terminalName = terminal.name,
+            displayName = common.sanitizeName(payload.displayName, "Operator"),
+            requestedAt = common.now(),
+            approved = false,
+        }
+        state.communityAccountRequests[key].displayName =
+            common.sanitizeName(payload.displayName, state.communityAccountRequests[key].displayName)
+        local saved, saveError = persist(true)
+        if not saved then
+            state = before
+            sendCommunityError(senderId, message.requestId, "Could not save account request: " .. tostring(saveError))
+            return
+        end
+        if created then
+            addActivity("Community account requested at " .. terminal.name, colors.orange)
+        end
+        sendCommunityError(senderId, message.requestId, "Waiting for host approval", {
+            code = "community_account_pending",
+        })
+        return
+    end
+
+    state.communityAccountRequests[key] = nil
+    local account, code, createError = registerCommunityAccount(
+        senderId,
+        payload.displayName,
+        method
+    )
+    if not account then
+        state = before
+        sendCommunityError(senderId, message.requestId, "Could not create account: " .. tostring(createError), {
+            code = "community_account_failed",
+        })
+        return
+    end
+    pendingCommunityConfirmations[senderId] = {
+        accountId = account.id,
+        expiresAt = common.now() + 10 * 60 * 1000,
+    }
+    communityPacket(senderId, "community_created", {
+        accountId = account.id,
+        accessCode = code,
+        confirmationRequired = true,
+        message = "Re-enter this code once to confirm you saved it",
+        server = makeServerSnapshot(),
+    }, message.requestId)
+end
+
+local function handleCommunityLogin(senderId, message)
+    local terminal = communityTerminal(senderId)
+    if not terminal or terminal.status ~= "active" then
+        sendCommunityError(senderId, message.requestId, "Community terminal is not approved", {
+            code = "community_terminal_pending",
+        })
+        return
+    end
+    local allowed, retry = communityLoginAllowed(senderId)
+    if not allowed then
+        sendCommunityError(senderId, message.requestId, "Too many failed logins", {
+            code = "community_login_cooldown",
+            retrySeconds = retry,
+        })
+        return
+    end
+    local payload = message.payload or {}
+    local method = tostring(payload.method or "access")
+    local account
+    local loginError
+    local before = common.deepCopy(state)
+    if method == "quick" then
+        account, loginError = security.consumeQuickLogin(state, payload.code, common.now())
+        if account then
+            local saved, saveError = persist(true)
+            if not saved then
+                state = before
+                account = nil
+                loginError = "Could not consume Quick Login code: " .. tostring(saveError)
+            end
+        end
+    elseif method == "pin" then
+        account = security.findAccount(state, payload.accountId)
+        if not account or not security.verifyPin(account, state.hostSecret, payload.pin) then
+            account = nil
+            loginError = "Hacker Net ID or PIN was incorrect"
+        end
+    else
+        account, loginError = security.findAccountByCommunityCode(
+            state,
+            state.hostSecret,
+            payload.code
+        )
+    end
+    if not account then
+        recordCommunityLoginFailure(senderId)
+        sendCommunityError(senderId, message.requestId, loginError or "Login failed", {
+            code = "community_login_failed",
+        })
+        return
+    end
+    startCommunitySession(senderId, message.requestId, account, "Welcome back, " .. account.displayName)
+end
+
+local function handleCommunityMessage(senderId, message)
+    if message.kind == "community_hello" then
+        handleCommunityHello(senderId, message)
+        return
+    elseif message.kind == "community_create" then
+        handleCommunityCreate(senderId, message)
+        return
+    elseif message.kind == "community_login" then
+        handleCommunityLogin(senderId, message)
+        return
+    elseif message.kind == "community_confirm_code" then
+        local pending = pendingCommunityConfirmations[senderId]
+        local account = security.findAccountByCommunityCode(
+            state,
+            state.hostSecret,
+            message.payload and message.payload.code
+        )
+        if not pending or common.now() >= pending.expiresAt
+            or not account or account.id ~= pending.accountId then
+            recordCommunityLoginFailure(senderId)
+            sendCommunityError(senderId, message.requestId, "The confirmation code did not match", {
+                code = "community_code_confirmation_failed",
+            })
+            return
+        end
+        startCommunitySession(senderId, message.requestId, account, "Access Code confirmed")
+        return
+    end
+
+    local account, session = communityAccount(senderId)
+    if not account or not session or message.sessionToken ~= session.token then
+        sendCommunityError(senderId, message.requestId, "Community session expired", {
+            code = "community_session_expired",
+        })
+        return
+    end
+    if common.now() >= session.expiresAt then
+        closeCommunitySession(senderId)
+        sendCommunityError(senderId, message.requestId, "Community session timed out", {
+            code = "community_session_expired",
+        })
+        return
+    end
+    if message.kind ~= "community_sync" then
+        session.lastActivity = common.now()
+        session.expiresAt = common.now() + security.COMMUNITY_IDLE_MS
+    end
+    if message.kind == "community_logout" then
+        closeCommunitySession(senderId, "Logged out")
+    elseif message.kind == "community_sync" or message.kind == "community_activity" then
+        sendCommunitySnapshot(senderId, message.requestId)
+    elseif message.kind == "community_hack_batch" then
+        local queued, queueError, queueDetails = queueClickBatch(
+            account,
+            senderId,
+            "community",
+            message.requestId,
+            message.payload and message.payload.count
+        )
+        if not queued then
+            sendCommunityError(senderId, message.requestId, queueError, queueDetails)
+        end
+    elseif message.kind == "community_buy_core" then
+        communityMutate(senderId, message.requestId, function(target)
+            return economy.buyCore(target, message.payload.coreId, message.payload.amount)
+        end, "core", message.payload.coreId)
+    elseif message.kind == "community_buy_upgrade" then
+        communityMutate(senderId, message.requestId, function(target)
+            return economy.buyUpgrade(target, message.payload.upgradeId)
+        end, "upgrade", message.payload.upgradeId)
+    elseif message.kind == "community_prestige" then
+        communityMutate(senderId, message.requestId, function(target)
+            return progression.performPrestige(target, common.now())
+        end)
+    elseif message.kind == "community_toggle_privacy" then
+        communityMutate(senderId, message.requestId, function(target)
+            target.leaderboardAnonymous = not target.leaderboardAnonymous
+            return true,
+                target.leaderboardAnonymous and "Leaderboard privacy enabled"
+                    or "Leaderboard privacy disabled",
+                { anonymous = target.leaderboardAnonymous }
+        end)
+    elseif message.kind == "community_set_title" then
+        communityMutate(senderId, message.requestId, function(target)
+            local ok, titleError = progression.setTitle(target, message.payload.title)
+            return ok, ok and "Showcase title updated" or titleError, {
+                title = target.selectedTitle,
+            }
+        end)
+    else
+        sendCommunityError(senderId, message.requestId, "Unknown Community Terminal request")
+    end
+end
+
 local function handleMessage(senderId, message, protocol)
     if protocol ~= common.PROTOCOL or not common.isPacket(message) then
+        return
+    end
+
+    if message.kind:sub(1, 10) == "community_" then
+        handleCommunityMessage(senderId, message)
         return
     end
 
@@ -779,13 +1626,25 @@ local function handleMessage(senderId, message, protocol)
         accountId = account.id,
     }
 
-    if message.kind == "click" then
-        if not clickAllowed(senderId) then
-            sendError(senderId, message.requestId, "Click rate limit reached")
+    if message.kind == "click" or message.kind == "hack_batch" then
+        local count = message.kind == "hack_batch"
+            and math.floor(tonumber(message.payload.count) or 0) or 1
+        if count < 1 then
+            sendError(senderId, message.requestId, "Hack batch was empty", {
+                code = "invalid_hack_batch",
+            })
             return
         end
-        pendingClicks[senderId] = pendingClicks[senderId] or {}
-        pendingClicks[senderId][#pendingClicks[senderId] + 1] = message.requestId
+        local queued, queueError, queueDetails = queueClickBatch(
+            account,
+            senderId,
+            "personal",
+            message.requestId,
+            count
+        )
+        if not queued then
+            sendError(senderId, message.requestId, queueError, queueDetails)
+        end
     elseif message.kind == "buy_core" then
         mutate(senderId, message.requestId, function(target)
             return economy.buyCore(target, message.payload.coreId, message.payload.amount)
@@ -794,6 +1653,69 @@ local function handleMessage(senderId, message, protocol)
         mutate(senderId, message.requestId, function(target)
             return economy.buyUpgrade(target, message.payload.upgradeId)
         end, "upgrade", message.payload.upgradeId)
+    elseif message.kind == "prestige" then
+        mutate(senderId, message.requestId, function(target)
+            return progression.performPrestige(target, common.now())
+        end)
+    elseif message.kind == "create_quick_login" then
+        mutate(senderId, message.requestId, function(target)
+            local quick, quickError = security.createQuickLogin(
+                state,
+                target,
+                state.hostSecret,
+                common.now()
+            )
+            if not quick then
+                return false, quickError
+            end
+            return true, "Quick Login ready for two minutes", {
+                code = "quick_login_code",
+                quickCode = quick.code,
+                expiresAt = quick.expiresAt,
+            }
+        end)
+    elseif message.kind == "regenerate_community_code" then
+        mutate(senderId, message.requestId, function(target)
+            local code, codeError = security.issueCommunityCode(
+                state,
+                target,
+                state.hostSecret,
+                common.now()
+            )
+            if not code then
+                return false, codeError
+            end
+            return true, "Community Access Code regenerated", {
+                code = "community_access_code",
+                accessCode = code,
+            }
+        end)
+    elseif message.kind == "set_pin" then
+        mutate(senderId, message.requestId, function(target)
+            local ok, pinError = security.setPin(
+                target,
+                state.hostSecret,
+                message.payload.pin
+            )
+            return ok, ok and "Community PIN updated" or pinError, {
+                code = ok and "community_pin_set" or "community_pin_invalid",
+            }
+        end)
+    elseif message.kind == "set_title" then
+        mutate(senderId, message.requestId, function(target)
+            local ok, titleError = progression.setTitle(target, message.payload.title)
+            return ok, ok and "Showcase title updated" or titleError, {
+                title = target.selectedTitle,
+            }
+        end)
+    elseif message.kind == "toggle_privacy" then
+        mutate(senderId, message.requestId, function(target)
+            target.leaderboardAnonymous = not target.leaderboardAnonymous
+            return true,
+                target.leaderboardAnonymous and "Leaderboard privacy enabled"
+                    or "Leaderboard privacy disabled",
+                { anonymous = target.leaderboardAnonymous }
+        end)
     elseif message.kind == "create_transfer" then
         local before = common.deepCopy(state)
         local transfer, transferError, transferDetails = security.createTransferCode(
@@ -821,6 +1743,13 @@ local function handleMessage(senderId, message, protocol)
             existing = transferDetails and transferDetails.existing == true,
         })
     elseif message.kind == "sync" then
+        if not activePlayEndpoints[account.id] then
+            activePlayEndpoints[account.id] = {
+                senderId = senderId,
+                type = "personal",
+                claimedAt = os.clock(),
+            }
+        end
         sendSnapshot(senderId, message.requestId)
     else
         sendError(senderId, message.requestId, "Unknown request")
@@ -841,83 +1770,146 @@ local function productionTick()
         return
     end
 
-    -- Deliberately credit one configured tick only. We never compare wall-clock
-    -- timestamps, so unloaded/offline time cannot turn into catch-up income.
     local seconds = tonumber(config.tickSeconds) or 1
     local before = common.deepCopy(state)
+    local queuedBefore = pendingClicks
+    progression.tickClock(state, state.accounts, economy, seconds)
+    clockUnsaved = clockUnsaved + seconds
     local generated = 0
+    local clickGenerated = 0
     local clickNotices = {}
-    for senderId, requestIds in pairs(pendingClicks) do
-        local account = state.accounts[tostring(senderId)]
+    for queueKey, queue in pairs(pendingClicks) do
+        local account = security.findAccount(state, queue.accountId)
         if account then
             local gained = 0
             local criticals = 0
             local chains = 0
-            for _, requestId in ipairs(requestIds) do
-                if not hasSeenRequest(account, requestId) then
-                    local clickGain, result = economy.applyClick(account)
+            local highestCritical = 0
+            local longestChain = 0
+            local requestIds = {}
+            local totalCount = 0
+            local taskCompletions = {}
+            for _, entry in ipairs(queue.entries or {}) do
+                requestIds[#requestIds + 1] = entry.requestId
+                if not hasSeenRequest(account, entry.requestId) then
+                    local clickGain, result = economy.applyClicks(account, entry.count)
                     gained = gained + clickGain
-                    if result and result.critical then
-                        criticals = criticals + 1
-                    end
-                    if result and result.chain then
-                        chains = chains + 1
-                    end
-                    rememberRequest(account, requestId)
+                    totalCount = totalCount + (result.count or 0)
+                    criticals = criticals + (result.criticals or 0)
+                    chains = chains + (result.chains or 0)
+                    highestCritical = math.max(highestCritical, result.highestCritical or 0)
+                    longestChain = math.max(longestChain, result.longestChain or 0)
+                    rememberRequest(account, entry.requestId)
                 end
             end
-            clickNotices[senderId] = {
+            if totalCount > 0 then
+                local hackTask = progression.recordHacks(account, state, totalCount, {
+                    criticals = criticals,
+                    chains = chains,
+                    highestCritical = highestCritical,
+                    longestChain = longestChain,
+                })
+                local earnTask = progression.recordEarn(account, state, gained)
+                if hackTask then
+                    taskCompletions[#taskCompletions + 1] = hackTask
+                end
+                if earnTask then
+                    taskCompletions[#taskCompletions + 1] = earnTask
+                end
+            end
+            local achievements = progression.evaluateAchievements(account, common.now())
+            clickGenerated = clickGenerated + gained
+            clickNotices[queueKey] = {
+                recipient = queue.recipient,
+                endpointType = queue.endpointType,
                 requests = requestIds,
                 gained = gained,
+                count = totalCount,
                 criticals = criticals,
                 chains = chains,
+                achievements = achievements,
+                taskCompletions = taskCompletions,
             }
         end
     end
     pendingClicks = {}
     for _, account in pairs(state.accounts) do
         if account.accessStatus == "active" then
-            generated = generated + economy.applyProduction(account, seconds)
+            local produced = economy.applyProduction(account, seconds)
+            generated = generated + produced
+            if produced > 0 then
+                progression.recordEarn(account, state, produced)
+                progression.evaluateAchievements(account, common.now())
+            end
         end
     end
-    if generated <= 0 and next(clickNotices) == nil then
+    if generated <= 0 and next(clickNotices) == nil and clockUnsaved < 60 then
         return
     end
 
-    state.totalGenerated = math.min(common.MAX_VALUE, state.totalGenerated + generated)
+    state.totalGenerated = math.min(
+        common.MAX_VALUE,
+        state.totalGenerated + generated + clickGenerated
+    )
     local saved, saveError = persist()
     if not saved then
         state = before
+        pendingClicks = queuedBefore
         state.paused = true
         statusMessage = "SAVE FAILURE - GAME PAUSED: " .. tostring(saveError)
         addActivity("Production save failed; network paused", colors.red)
         broadcastSnapshots("Host save failed; production paused")
         return
     end
+    clockUnsaved = 0
     statusMessage = "Core tick saved +" .. common.formatNumber(generated)
     local directlyNotified = {}
-    for senderId, entry in pairs(clickNotices) do
-        local clickNotice = "+" .. common.formatNumber(entry.gained) .. " batched data"
+    local communityNotified = {}
+    for _, entry in pairs(clickNotices) do
+        local clickNotice = "+" .. common.formatNumber(entry.gained)
+            .. " DATA // " .. tostring(entry.count) .. " HACKS"
         if entry.criticals > 0 then
             clickNotice = clickNotice .. " | " .. tostring(entry.criticals) .. " CRIT"
         end
         if entry.chains > 0 then
             clickNotice = clickNotice .. " | " .. tostring(entry.chains) .. " CHAIN"
         end
-        sendSnapshot(
-            senderId,
-            entry.requests[#entry.requests],
-            clickNotice,
-            {
-                gained = entry.gained,
-                criticals = entry.criticals,
-                chains = entry.chains,
-            },
-            entry.requests
-        )
-        directlyNotified[senderId] = true
+        local details = {
+            gained = entry.gained,
+            count = entry.count,
+            criticals = entry.criticals,
+            chains = entry.chains,
+            achievements = entry.achievements,
+            taskCompletions = entry.taskCompletions,
+        }
+        if entry.endpointType == "community" then
+            sendCommunitySnapshot(
+                entry.recipient,
+                entry.requests[#entry.requests],
+                clickNotice,
+                details,
+                entry.requests
+            )
+            communityNotified[entry.recipient] = true
+        else
+            sendSnapshot(
+                entry.recipient,
+                entry.requests[#entry.requests],
+                clickNotice,
+                details,
+                entry.requests
+            )
+            directlyNotified[entry.recipient] = true
+        end
     end
     broadcastSnapshots(nil, directlyNotified)
+    for senderId, session in pairs(communitySessions) do
+        if common.now() >= session.expiresAt then
+            closeCommunitySession(senderId, "Session timed out")
+        elseif not communityNotified[senderId] then
+            sendCommunitySnapshot(senderId)
+        end
+    end
 end
 
 local function adminMutate(action, account, detail, mutation)
@@ -940,6 +1932,13 @@ local function adminMutate(action, account, detail, mutation)
     if account and account.accessStatus == "active" and sessionTokens[tonumber(account.computerId)] then
         sendSnapshot(tonumber(account.computerId), nil, "Account updated by host")
     end
+    if account then
+        for senderId, session in pairs(communitySessions) do
+            if session.accountId == account.id then
+                sendCommunitySnapshot(senderId, nil, "Account updated by host")
+            end
+        end
+    end
     return true
 end
 
@@ -947,6 +1946,7 @@ local function resetProgress(account)
     account.data = 0
     account.lifetimeData = 0
     account.totalClicks = 0
+    account.runClicks = 0
     account.clickLevel = 0
     account.criticalLevel = 0
     account.criticalHits = 0
@@ -956,9 +1956,27 @@ local function resetProgress(account)
     account.overclockLevel = 0
     account.coolingLevel = 0
     account.fabricationLevel = 0
+    account.prestigeCount = 0
+    account.runDataEarned = 0
+    account.runActiveSeconds = 0
+    account.runStartedAt = common.now()
+    account.fastestPrestigeSeconds = nil
+    account.prestigeHistory = {}
+    account.highestCriticalHit = 0
+    account.longestExploitChain = 0
+    account.achievements = {}
+    account.achievementPoints = 0
+    account.selectedTitle = ""
+    account.taskStreak = 0
+    account.bestTaskStreak = 0
+    account.totalTasksCompleted = 0
+    account.lastTaskCompletedDay = nil
+    account.dailyTask = nil
+    account.periodStats = nil
     account.cores = {}
     account.recentRequests = {}
     account.recentRequestOrder = {}
+    progression.normalizeAccount(account, state)
 end
 
 local function revokeSession(computerId, message)
@@ -969,7 +1987,12 @@ local function revokeSession(computerId, message)
     sendError(computerId, nil, message or "Session revoked by host", { code = "session_revoked" })
     sessionTokens[computerId] = nil
     activeClients[computerId] = nil
-    pendingClicks[computerId] = nil
+    pendingClicks["personal:" .. tostring(computerId)] = nil
+    for accountId, endpoint in pairs(activePlayEndpoints) do
+        if endpoint.senderId == computerId and endpoint.type == "personal" then
+            activePlayEndpoints[accountId] = nil
+        end
+    end
 end
 
 local function pendingSecurityItems()
@@ -982,6 +2005,24 @@ local function pendingSecurityItems()
             requestedAt = tonumber(request.requestedAt) or 0,
             request = request,
         }
+    end
+    for key, request in pairs(state.communityTerminalRequests or {}) do
+        items[#items + 1] = {
+            kind = "community_terminal",
+            key = key,
+            requestedAt = tonumber(request.requestedAt) or 0,
+            request = request,
+        }
+    end
+    for key, request in pairs(state.communityAccountRequests or {}) do
+        if request.approved ~= true then
+            items[#items + 1] = {
+                kind = "community_account",
+                key = key,
+                requestedAt = tonumber(request.requestedAt) or 0,
+                request = request,
+            }
+        end
     end
     for code, transfer in pairs(state.transferCodes) do
         if transfer.approvalRequired and transfer.requestedComputerId then
@@ -1124,14 +2165,41 @@ local function currentAlert()
     if config.hostnameMigrationError then
         return "HTP CONFIG MIGRATION ERROR"
     end
-    if config.requireBackupDisk and #storage.backupMounts() == 0 then
+    if config.requireBackupDisk and #storage.backupMounts(config) == 0 then
         return "REQUIRED BACKUP DISK MISSING"
+    end
+    if #storage.roleMounts(config, "data") > 1 then
+        return "MULTIPLE DATA DISKS - KEEP EXACTLY ONE"
+    end
+    if storage.assignedRoleCount
+        and storage.assignedRoleCount(config, "data") > 0
+        and #storage.roleMounts(config, "data") == 0 then
+        return "DATA DISK MISSING - SAVING TO COMPUTER"
+    end
+    if storage.assignedRoleCount
+        and storage.assignedRoleCount(config, "backup") > #storage.backupMounts(config) then
+        return "ONE OR MORE ASSIGNED BACKUP DISKS ARE MISSING"
     end
     if lastSaveStatus.primary ~= "ok" and lastSaveStatus.primary ~= "not saved yet" then
         return "PRIMARY SAVE ERROR: " .. tostring(lastSaveStatus.primary)
     end
     if #(lastSaveStatus.mirrorErrors or {}) > 0 then
         return "BACKUP ERROR: " .. tostring(lastSaveStatus.mirrorErrors[1])
+    end
+    if lastSaveStatus.archive and lastSaveStatus.archive.error then
+        return "HISTORY ARCHIVE NEEDED: " .. tostring(lastSaveStatus.archive.error)
+    end
+    if #(lastSaveStatus.recoveryErrors or {}) > 0 then
+        return "RECOVERY COPY ERROR: " .. tostring(lastSaveStatus.recoveryErrors[1])
+    elseif lastSaveStatus.recoveryError then
+        return "RECOVERY COPY ERROR: " .. tostring(lastSaveStatus.recoveryError)
+    end
+    local storageStatus = backupStatuses()
+    local internal = storageStatus.internal or {}
+    if tonumber(internal.free) and tonumber(internal.capacity)
+        and tonumber(internal.capacity) > 0
+        and tonumber(internal.free) < tonumber(internal.capacity) * 0.10 then
+        return "COMPUTER STORAGE LOW - ASSIGN DATA / ARCHIVE"
     end
     local pending = #pendingSecurityItems()
     if pending > 0 then
@@ -1188,7 +2256,7 @@ local function drawOverview(target, displayName, width, top, bottom)
             2,
             top + 2,
             "SAVES " .. tostring(state.saveCounter or 0)
-                .. "  //  BACKUPS " .. tostring(#storage.backupMounts())
+                .. "  //  BACKUPS " .. tostring(#storage.backupMounts(config))
                 .. "  //  QUEUED " .. tostring(queuedClickCount()),
             colors.lightGray,
             colors.black,
@@ -1480,10 +2548,26 @@ local function drawPlayerAccess(target, displayName, account, width, top, bottom
         colors.black,
         width - 3
     )
+    local codeText = lastCommunityAdminCodeAccountId == account.id
+        and ("NEW ACCESS CODE " .. tostring(lastCommunityAdminCode) .. " // SAVE IT NOW")
+        or ("COMMUNITY CODE " .. (account.communityCodeVerifier and "SET" or "NOT SET")
+            .. " // PIN " .. (account.pinVerifier and "SET" or "NOT SET"))
+    writeAt(
+        target,
+        2,
+        top + 3,
+        codeText,
+        lastCommunityAdminCodeAccountId == account.id and colors.yellow or colors.lightGray,
+        colors.black,
+        width - 3
+    )
     local eachTop = math.max(6, math.floor((width - 2) / 3))
-    button(target, displayName, "player_access_active", 2, top + 4, 1 + eachTop, top + 5, "RESTORE", colors.lime, account.accessStatus ~= "active")
-    button(target, displayName, "request_player_suspend", 2 + eachTop, top + 4, 1 + eachTop * 2, top + 5, "SUSPEND", colors.orange, account.accessStatus ~= "suspended")
-    button(target, displayName, "player_ban", 2 + eachTop * 2, top + 4, width - 1, top + 5, "BAN", colors.red, account.accessStatus ~= "banned")
+    button(target, displayName, "player_access_active", 2, top + 4, 1 + eachTop, top + 4, "RESTORE", colors.lime, account.accessStatus ~= "active")
+    button(target, displayName, "request_player_suspend", 2 + eachTop, top + 4, 1 + eachTop * 2, top + 4, "SUSPEND", colors.orange, account.accessStatus ~= "suspended")
+    button(target, displayName, "player_ban", 2 + eachTop * 2, top + 4, width - 1, top + 4, "BAN", colors.red, account.accessStatus ~= "banned")
+    local half = math.floor(width / 2)
+    button(target, displayName, "request_player_community_code", 2, top + 5, half - 1, top + 5, "NEW ACCESS CODE", colors.yellow, true)
+    button(target, displayName, "request_player_clear_pin", half + 1, top + 5, width - 1, top + 5, "CLEAR PIN", colors.orange, account.pinVerifier ~= nil)
     local each = math.max(6, math.floor((width - 2) / 3))
     button(target, displayName, "player_revoke_session", 2, bottom - 1, 1 + each, bottom, "REVOKE SESSION", colors.purple, true)
     button(target, displayName, "player_revoke_old", 2 + each, bottom - 1, 1 + each * 2, bottom, "REVOKE OLD", colors.orange, #(account.computerHistory or {}) > 1)
@@ -1559,7 +2643,7 @@ local function drawSecurity(target, displayName, width, top, bottom)
     local current = items[securityPage]
     local approvalText = config.requireJoinApproval ~= false and "REQUIRED" or "OPEN"
     local approvalColor = config.requireJoinApproval ~= false and colors.lime or colors.orange
-    writeAt(target, 2, top, "NEW PLAYER APPROVAL  " .. approvalText, approvalColor, colors.black, width - 3)
+    writeAt(target, 2, top, "ACCESS APPROVAL  " .. approvalText, approvalColor, colors.black, width - 3)
     writeAt(
         target,
         2,
@@ -1615,6 +2699,50 @@ local function drawSecurity(target, displayName, width, top, bottom)
             colors.black,
             width - 3
         )
+    elseif current and current.kind == "community_terminal" then
+        local request = current.request
+        writeAt(target, 2, top + 5, "COMMUNITY TERMINAL REQUEST", colors.orange)
+        writeAt(
+            target,
+            2,
+            top + 6,
+            tostring(request.name) .. "  //  COMPUTER #" .. tostring(request.computerId),
+            colors.white,
+            colors.black,
+            width - 3
+        )
+        writeAt(
+            target,
+            2,
+            top + 7,
+            "REQUEST " .. tostring(securityPage) .. "/" .. tostring(#items)
+                .. "  //  PUBLIC KIOSK ACCESS",
+            colors.lightGray,
+            colors.black,
+            width - 3
+        )
+    elseif current and current.kind == "community_account" then
+        local request = current.request
+        writeAt(target, 2, top + 5, "COMMUNITY ACCOUNT REQUEST", colors.orange)
+        writeAt(
+            target,
+            2,
+            top + 6,
+            tostring(request.displayName) .. "  //  " .. tostring(request.terminalName),
+            colors.white,
+            colors.black,
+            width - 3
+        )
+        writeAt(
+            target,
+            2,
+            top + 7,
+            "REQUEST " .. tostring(securityPage) .. "/" .. tostring(#items)
+                .. "  //  TERMINAL #" .. tostring(request.terminalId),
+            colors.lightGray,
+            colors.black,
+            width - 3
+        )
     elseif current and current.kind == "transfer" then
         local transfer = current.transfer
         local account = security.findAccount(state, transfer.accountId)
@@ -1640,7 +2768,7 @@ local function drawSecurity(target, displayName, width, top, bottom)
             width - 3
         )
     else
-        writeAt(target, 2, top + 6, "No join or transfer approvals are waiting.", colors.lime, colors.black, width - 3)
+        writeAt(target, 2, top + 6, "No access or transfer approvals are waiting.", colors.lime, colors.black, width - 3)
     end
 
     if #items > 1 then
@@ -1697,47 +2825,215 @@ local function drawSecurity(target, displayName, width, top, bottom)
     )
 end
 
-local function drawStorage(target, width, top, bottom)
-    local disks = backupStatuses()
+local function sortedCommunityTerminals()
+    local terminals = {}
+    for _, terminal in pairs(state.communityTerminals or {}) do
+        terminals[#terminals + 1] = terminal
+    end
+    table.sort(terminals, function(left, right)
+        return tostring(left.name or ""):lower() < tostring(right.name or ""):lower()
+    end)
+    return terminals
+end
+
+local function drawKiosks(target, displayName, width, top, bottom)
+    local terminals = sortedCommunityTerminals()
     writeAt(
         target,
         2,
         top,
-        "PRIMARY SAVE #" .. tostring(state.saveCounter or 0)
-            .. "  //  MIRRORED " .. tostring(lastSaveStatus.mirrored or 0),
+        tostring(#terminals) .. " COMMUNITY TERMINAL(S)",
         colors.cyan,
         colors.black,
         width - 3
     )
-    local y = top + 2
-    for _, disk in ipairs(disks) do
-        if y > bottom then
-            break
-        end
-        local health = disk.valid and "HEALTHY" or "WAITING"
-        local healthColor = disk.valid and colors.lime or colors.orange
+    if #terminals == 0 then
+        writeAt(target, 2, top + 3, "No approved Community Terminals yet.", colors.orange, colors.black, width - 3)
+        writeAt(target, 2, top + 4, "Install one, then approve it under SECURITY.", colors.lightGray, colors.black, width - 3)
+        return
+    end
+    kioskPage = common.clamp(kioskPage, 1, #terminals)
+    local terminal = terminals[kioskPage]
+    local session = communitySessions[tonumber(terminal.computerId)]
+    local account = session and security.findAccount(state, session.accountId) or nil
+    writeAt(
+        target,
+        2,
+        top + 2,
+        tostring(terminal.name) .. "  //  COMPUTER #" .. tostring(terminal.computerId),
+        terminal.status == "active" and colors.lime or colors.red,
+        colors.black,
+        width - 3
+    )
+    writeAt(
+        target,
+        2,
+        top + 3,
+        "STATUS " .. tostring(terminal.status):upper()
+            .. "  //  " .. (account and ("LOGGED IN: " .. account.displayName) or "PUBLIC SCREEN"),
+        account and colors.yellow or colors.lightGray,
+        colors.black,
+        width - 3
+    )
+    writeAt(
+        target,
+        2,
+        top + 4,
+        "LAST SEEN "
+            .. common.formatDuration(math.max(0, (common.now() - (terminal.lastSeenAt or common.now())) / 1000))
+            .. " AGO",
+        colors.lightGray,
+        colors.black,
+        width - 3
+    )
+    if session then
         writeAt(
             target,
             2,
-            y,
-            tostring(disk.drive) .. "  DISK #" .. tostring(disk.diskId or "?"),
-            colors.white,
+            top + 5,
+            "AUTO LOGOUT IN "
+                .. common.formatDuration(math.max(0, (session.expiresAt - common.now()) / 1000)),
+            colors.orange,
             colors.black,
-            math.max(1, width - #health - 4)
+            width - 3
         )
-        writeAt(target, math.max(2, width - #health - 1), y, health, healthColor)
-        if y + 1 <= bottom then
-            local detail = disk.valid
-                and ("SAVE #" .. tostring(disk.saveCounter or 0) .. "  //  " .. tostring(disk.mount))
-                or tostring(disk.error or "Waiting for mirror")
-            writeAt(target, 4, y + 1, detail, colors.lightGray, colors.black, width - 5)
-        end
-        y = y + 3
     end
+    local each = math.max(6, math.floor((width - 2) / 4))
+    button(target, displayName, "kiosk_prev", 2, bottom - 1, 1 + each, bottom, "< KIOSK", colors.blue, #terminals > 1)
+    button(target, displayName, "kiosk_rename", 2 + each, bottom - 1, 1 + each * 2, bottom, "NAME", colors.cyan, true, terminal.computerId)
+    button(target, displayName, "kiosk_end_session", 2 + each * 2, bottom - 1, 1 + each * 3, bottom, "LOG OUT", colors.orange, session ~= nil, terminal.computerId)
+    button(
+        target,
+        displayName,
+        terminal.status == "active" and "request_kiosk_revoke" or "kiosk_restore",
+        2 + each * 3,
+        bottom - 1,
+        width - 1,
+        bottom,
+        terminal.status == "active" and "REVOKE" or "RESTORE",
+        terminal.status == "active" and colors.red or colors.lime,
+        true,
+        terminal.computerId
+    )
+end
+
+local function storageAmount(value)
+    if value == nil then
+        return "?"
+    end
+    return value == "unlimited" and "UNLIMITED" or common.formatNumber(value)
+end
+
+local function drawStorage(target, displayName, width, top, bottom)
+    local disks = backupStatuses()
+    local internal = disks.internal or {}
+    writeAt(
+        target,
+        2,
+        top,
+        "SAVE #" .. tostring(state.saveCounter or 0)
+            .. "  //  " .. tostring(lastSaveStatus.primaryPath or storage.STATE_PATH),
+        colors.cyan,
+        colors.black,
+        width - 3
+    )
+    writeAt(
+        target,
+        2,
+        top + 1,
+        "COMPUTER FREE " .. storageAmount(internal.free)
+            .. " / " .. storageAmount(internal.capacity)
+            .. "  //  MIRRORS " .. tostring(lastSaveStatus.mirrored or 0),
+        tonumber(internal.free) and tonumber(internal.capacity)
+            and tonumber(internal.free) < tonumber(internal.capacity) * 0.15
+            and colors.red or colors.lightGray,
+        colors.black,
+        width - 3
+    )
+
     if #disks == 0 then
-        writeAt(target, 2, top + 2, "No HACKER_NET_BACKUP floppies detected.", colors.orange, colors.black, width - 3)
-        writeAt(target, 2, top + 3, "Insert a labeled disk in any connected drive.", colors.lightGray, colors.black, width - 3)
+        writeAt(target, 2, top + 4, "No writable disk media detected.", colors.orange, colors.black, width - 3)
+        writeAt(
+            target,
+            2,
+            top + 5,
+            "Attach disk drives, insert media, then return here.",
+            colors.lightGray,
+            colors.black,
+            width - 3
+        )
+        return
     end
+
+    storagePage = common.clamp(storagePage, 1, #disks)
+    local disk = disks[storagePage]
+    local roleName = storage.ROLE_NAMES[disk.role] or "UNASSIGNED"
+    local health = disk.writable and (disk.valid and "VALID" or "READY") or "READ ONLY"
+    local healthColor = disk.writable and (disk.valid and colors.lime or colors.orange) or colors.red
+    writeAt(
+        target,
+        2,
+        top + 3,
+        "MEDIA " .. tostring(storagePage) .. "/" .. tostring(#disks)
+            .. "  //  " .. tostring(disk.alias ~= "" and disk.alias or disk.drive),
+        colors.white,
+        colors.black,
+        width - 3
+    )
+    writeAt(
+        target,
+        2,
+        top + 4,
+        "DISK #" .. tostring(disk.diskId or "?")
+            .. "  //  ROLE " .. roleName,
+        disk.selectedPrimary and colors.lime or colors.cyan,
+        colors.black,
+        width - 3
+    )
+    writeAt(
+        target,
+        2,
+        top + 5,
+        "FREE " .. storageAmount(disk.free)
+            .. " / " .. storageAmount(disk.capacity)
+            .. "  //  " .. health,
+        healthColor,
+        colors.black,
+        width - 3
+    )
+    writeAt(
+        target,
+        2,
+        top + 6,
+        disk.valid
+            and ("SAVE #" .. tostring(disk.saveCounter) .. "  //  " .. tostring(disk.path))
+            or tostring(disk.path or "No role file yet"),
+        colors.lightGray,
+        colors.black,
+        width - 3
+    )
+
+    if disk.role == "data" and fs.exists(storage.STATE_PATH) then
+        button(
+            target,
+            displayName,
+            "request_storage_migrate",
+            2,
+            bottom - 3,
+            width - 1,
+            bottom - 2,
+            "MIGRATE LIVE DATA TO THIS DISK",
+            colors.orange,
+            true,
+            disk.key
+        )
+    end
+
+    local each = math.max(6, math.floor((width - 2) / 4))
+    button(target, displayName, "storage_prev", 2, bottom - 1, 1 + each, bottom, "< MEDIA", colors.blue, #disks > 1)
+    button(target, displayName, "storage_role", 2 + each, bottom - 1, 1 + each * 2, bottom, "CHANGE ROLE", colors.purple, disk.writable, disk.key)
+    button(target, displayName, "storage_alias", 2 + each * 2, bottom - 1, 1 + each * 3, bottom, "NAME", colors.cyan, true, disk.key)
+    button(target, displayName, "storage_next", 2 + each * 3, bottom - 1, width - 1, bottom, "MEDIA >", colors.blue, #disks > 1)
 end
 
 local function drawDisplays(target, displayName, width, top, bottom)
@@ -1948,8 +3244,10 @@ local function drawHost(target, displayName)
         drawPlayers(target, displayName, width, top, bottom)
     elseif hostPage == "security" then
         drawSecurity(target, displayName, width, top, bottom)
+    elseif hostPage == "kiosks" then
+        drawKiosks(target, displayName, width, top, bottom)
     elseif hostPage == "storage" then
-        drawStorage(target, width, top, bottom)
+        drawStorage(target, displayName, width, top, bottom)
     elseif hostPage == "displays" then
         drawDisplays(target, displayName, width, top, bottom)
     elseif hostPage == "system" then
@@ -1963,8 +3261,15 @@ local function drawHost(target, displayName)
 end
 
 local function drawLeaderboard(target)
-    local width, _, top, bottom = baseScreen(target, "GLOBAL RANK", false)
-    local board = economy.leaderboard(state.accounts, math.max(1, bottom - top + 1))
+    local categories = publicLeaderboardCategories()
+    local categoryId = categories[(math.floor(os.clock() / 8) % #categories) + 1]
+    local category = progression.category(categoryId)
+    local width, _, top, bottom = baseScreen(
+        target,
+        category and category.name or tostring(categoryId):gsub("_", " "):upper(),
+        false
+    )
+    local board = publicLeaderboards()[categoryId] or {}
     target.setBackgroundColor(colors.black)
     for index, row in ipairs(board) do
         local y = top + index - 1
@@ -1973,7 +3278,8 @@ local function drawLeaderboard(target)
             target.setTextColor(index == 1 and colors.yellow or colors.cyan)
             local left = index .. ". " .. row.name
             target.write(left:sub(1, math.max(1, width - 14)))
-            local amount = common.formatNumber(row.lifetimeData)
+            local amount = categoryId == "fastest_prestige"
+                and common.formatDuration(row.value) or common.formatNumber(row.value)
             target.setCursorPos(math.max(2, width - #amount - 1), y)
             target.setTextColor(colors.white)
             target.write(amount)
@@ -1989,7 +3295,7 @@ local function drawStatus(target)
         "PLAYERS   " .. accountCount(),
         "ACTIVE    " .. activeClientCount(),
         "SAVES     " .. (state.saveCounter or 0),
-        "BACKUPS   " .. #storage.backupMounts(),
+        "BACKUPS   " .. #storage.backupMounts(config),
         "VERSION   " .. version.version,
     }
     for index, line in ipairs(lines) do
@@ -2138,6 +3444,67 @@ local function submitTextInput()
         playerSearch = tostring(input.value or ""):gsub("[%c]", ""):sub(1, 24)
         playerPage = 1
         statusMessage = playerSearch ~= "" and ("Player filter: " .. playerSearch) or "Player filter cleared"
+        return
+    end
+    if input.action == "storage_alias" then
+        local selected
+        for _, disk in ipairs(storage.backupStatus(config)) do
+            if disk.key == input.storageKey then
+                selected = disk
+                break
+            end
+        end
+        if not selected or selected.role == "unassigned" then
+            statusMessage = "Assign a storage role before naming this disk"
+            return
+        end
+        local previousAssignments = common.deepCopy(config.storageAssignments or {})
+        local alias = common.sanitizeName(input.value, ""):sub(1, 16)
+        local assigned, assignError = storage.assign(
+            config,
+            selected.key,
+            selected.role,
+            alias
+        )
+        if not assigned then
+            statusMessage = "Could not name disk: " .. tostring(assignError)
+            return
+        end
+        local saved, saveError = common.saveConfig(config)
+        if not saved then
+            config.storageAssignments = previousAssignments
+            statusMessage = "Could not save disk name: " .. tostring(saveError)
+            return
+        end
+        adminMutate(
+            "storage_alias_changed",
+            nil,
+            selected.key .. " named " .. tostring(alias),
+            function()
+                return true
+            end
+        )
+        backupStatusCheckedAt = -100
+        return
+    end
+    if input.action == "kiosk_name" then
+        local terminal = state.communityTerminals[tostring(input.computerId)]
+        if not terminal then
+            statusMessage = "Community Terminal no longer exists"
+            return
+        end
+        local previous = terminal.name
+        local updated = common.sanitizeName(input.value, previous)
+        adminMutate(
+            "community_terminal_renamed",
+            nil,
+            previous .. " -> " .. updated .. " (#" .. tostring(input.computerId) .. ")",
+            function()
+                terminal.name = updated
+                return true
+            end
+        )
+        sendCommunityPublic(tonumber(input.computerId), nil, "Terminal renamed " .. updated)
         return
     end
 
@@ -2398,6 +3765,73 @@ local function performAction(action, payload)
                 revokeSession(account.computerId, "Account banned: " .. reason)
             end
         end
+    elseif action == "request_player_community_code" then
+        local account = selectedAccount()
+        if account then
+            confirmation = {
+                action = "player_community_code_confirm",
+                payload = account.id,
+                title = "RESET COMMUNITY CODE?",
+                detail = account.displayName .. " // " .. account.id
+                    .. " // THE OLD CODE WILL STOP WORKING",
+            }
+        end
+    elseif action == "player_community_code_confirm" then
+        local account = security.findAccount(state, payload)
+        if account then
+            local issuedCode
+            local saved, saveError = adminMutate(
+                "community_code_reset",
+                account,
+                account.displayName .. " Community Access Code reset",
+                function()
+                    local code, codeError = security.issueCommunityCode(
+                        state,
+                        account,
+                        state.hostSecret,
+                        common.now()
+                    )
+                    if not code then
+                        return false, codeError
+                    end
+                    issuedCode = code
+                    return true
+                end
+            )
+            if saved then
+                lastCommunityAdminCode = issuedCode
+                lastCommunityAdminCodeAccountId = account.id
+                statusMessage = "New code " .. issuedCode .. " for " .. account.id
+            else
+                statusMessage = "Could not reset Community Access Code: " .. tostring(saveError)
+            end
+        end
+    elseif action == "request_player_clear_pin" then
+        local account = selectedAccount()
+        if account and account.pinVerifier then
+            confirmation = {
+                action = "player_clear_pin_confirm",
+                payload = account.id,
+                title = "CLEAR COMMUNITY PIN?",
+                detail = account.displayName .. " // " .. account.id
+                    .. " // ACCESS CODE LOGIN WILL STILL WORK",
+            }
+        end
+    elseif action == "player_clear_pin_confirm" then
+        local account = security.findAccount(state, payload)
+        if account then
+            adminMutate(
+                "community_pin_cleared",
+                account,
+                account.displayName .. " Community PIN cleared",
+                function()
+                    account.pinSalt = nil
+                    account.pinVerifier = nil
+                    account.pinChangedAt = common.now()
+                    return true
+                end
+            )
+        end
     elseif action == "player_revoke_session" then
         local account = selectedAccount()
         if account then
@@ -2526,6 +3960,94 @@ local function performAction(action, payload)
             if denied then
                 sendError(computerId, nil, "This terminal was denied by the host", { code = "join_denied" })
             end
+        elseif item and item.kind == "community_terminal"
+            and action == "security_approve" then
+            local request = item.request
+            local approved = adminMutate(
+                "community_terminal_approved",
+                nil,
+                tostring(request.name) .. " #" .. tostring(request.computerId) .. " approved",
+                function()
+                    state.deniedTerminals[item.key] = nil
+                    security.approveCommunityTerminal(
+                        state,
+                        request.computerId,
+                        request.name,
+                        common.now()
+                    )
+                    return true
+                end
+            )
+            if approved then
+                sendCommunityPublic(
+                    request.computerId,
+                    nil,
+                    "Community Terminal approved"
+                )
+            end
+        elseif item and item.kind == "community_terminal" then
+            local request = item.request
+            local denied = adminMutate(
+                "community_terminal_denied",
+                nil,
+                tostring(request.name) .. " #" .. tostring(request.computerId) .. " denied",
+                function()
+                    state.communityTerminalRequests[item.key] = nil
+                    state.deniedTerminals[item.key] = {
+                        at = common.now(),
+                        reason = "Community Terminal denied by host",
+                    }
+                    return true
+                end
+            )
+            if denied then
+                sendCommunityError(
+                    request.computerId,
+                    nil,
+                    "Community Terminal was denied by the host",
+                    { code = "community_terminal_denied" }
+                )
+            end
+        elseif item and item.kind == "community_account"
+            and action == "security_approve" then
+            local request = item.request
+            local approved = adminMutate(
+                "community_account_approved",
+                nil,
+                tostring(request.displayName) .. " approved at terminal #" .. tostring(request.terminalId),
+                function()
+                    request.approved = true
+                    request.approvedAt = common.now()
+                    return true
+                end
+            )
+            if approved then
+                sendCommunityPublic(
+                    request.terminalId,
+                    nil,
+                    "Account creation approved",
+                    { registrationApproved = true }
+                )
+            end
+        elseif item and item.kind == "community_account" then
+            local request = item.request
+            local denied = adminMutate(
+                "community_account_denied",
+                nil,
+                tostring(request.displayName) .. " denied at terminal #" .. tostring(request.terminalId),
+                function()
+                    state.communityAccountRequests[item.key] = nil
+                    return true
+                end
+            )
+            if denied then
+                sendCommunityError(
+                    request.terminalId,
+                    nil,
+                    "Account creation was denied by the host",
+                    { code = "community_account_denied" }
+                )
+            end
         elseif item and item.kind == "transfer" and action == "security_approve" then
             local transferred, transferError = applyRequestedTransfer(
                 item.transfer.requestedComputerId,
@@ -2550,6 +4072,185 @@ local function performAction(action, payload)
         end
         local remaining = pendingSecurityItems()
         securityPage = common.clamp(securityPage, 1, math.max(1, #remaining))
+    elseif action == "kiosk_prev" then
+        local terminals = sortedCommunityTerminals()
+        kioskPage = #terminals > 0 and ((kioskPage - 2) % #terminals) + 1 or 1
+    elseif action == "kiosk_rename" then
+        local terminal = state.communityTerminals[tostring(payload)]
+        if terminal then
+            beginTextInput(
+                "kiosk_name",
+                "NAME COMMUNITY TERMINAL",
+                "VISIBLE ON THE PUBLIC LOGIN SCREEN",
+                terminal.name,
+                false,
+                nil,
+                20
+            )
+            textInput.computerId = tonumber(payload)
+        end
+    elseif action == "kiosk_end_session" then
+        closeCommunitySession(tonumber(payload), "Session ended by host")
+        statusMessage = "Community session ended"
+    elseif action == "request_kiosk_revoke" then
+        local terminal = state.communityTerminals[tostring(payload)]
+        if terminal then
+            confirmation = {
+                action = "kiosk_revoke_confirm",
+                payload = tonumber(payload),
+                title = "REVOKE " .. tostring(terminal.name):upper() .. "?",
+                detail = "PUBLIC ACCESS AND ACTIVE LOGIN WILL END.",
+            }
+        end
+    elseif action == "kiosk_revoke_confirm" then
+        local terminal = state.communityTerminals[tostring(payload)]
+        if terminal then
+            local revoked = adminMutate(
+                "community_terminal_revoked",
+                nil,
+                terminal.name .. " #" .. tostring(payload) .. " revoked",
+                function()
+                    return security.setCommunityTerminalStatus(state, payload, "revoked")
+                end
+            )
+            if revoked then
+                closeCommunitySession(tonumber(payload), "Community Terminal revoked by host")
+            end
+        end
+    elseif action == "kiosk_restore" then
+        local terminal = state.communityTerminals[tostring(payload)]
+        if terminal then
+            local restored = adminMutate(
+                "community_terminal_restored",
+                nil,
+                terminal.name .. " #" .. tostring(payload) .. " restored",
+                function()
+                    return security.setCommunityTerminalStatus(state, payload, "active")
+                end
+            )
+            if restored then
+                sendCommunityPublic(tonumber(payload), nil, "Community Terminal restored")
+            end
+        end
+    elseif action == "storage_prev" then
+        local disks = backupStatuses(true)
+        storagePage = #disks > 0 and ((storagePage - 2) % #disks) + 1 or 1
+    elseif action == "storage_next" then
+        local disks = backupStatuses(true)
+        storagePage = #disks > 0 and (storagePage % #disks) + 1 or 1
+    elseif action == "storage_role" then
+        local selected
+        for _, disk in ipairs(backupStatuses(true)) do
+            if disk.key == payload then
+                selected = disk
+                break
+            end
+        end
+        if selected then
+            local roles = { "unassigned", "data", "backup", "archive", "recovery", "update" }
+            local current = 1
+            for index, role in ipairs(roles) do
+                if role == selected.role then
+                    current = index
+                    break
+                end
+            end
+            local nextRole = roles[(current % #roles) + 1]
+            local previousAssignments = common.deepCopy(config.storageAssignments or {})
+            local assigned, assignError = storage.assign(
+                config,
+                selected.key,
+                nextRole,
+                selected.alias
+            )
+            if not assigned then
+                statusMessage = "Could not change storage role: " .. tostring(assignError)
+            else
+                local configSaved, configSaveError = common.saveConfig(config)
+                if not configSaved then
+                    config.storageAssignments = previousAssignments
+                    storage.assign(
+                        config,
+                        selected.key,
+                        selected.role,
+                        selected.alias
+                    )
+                    statusMessage = "Could not save storage role: " .. tostring(configSaveError)
+                else
+                    local audited, auditError = adminMutate(
+                        "storage_role_changed",
+                        nil,
+                        selected.key .. " " .. selected.role .. " -> " .. nextRole,
+                        function()
+                            return true
+                        end
+                    )
+                    if not audited then
+                        config.storageAssignments = previousAssignments
+                        storage.assign(
+                            config,
+                            selected.key,
+                            selected.role,
+                            selected.alias
+                        )
+                        common.saveConfig(config)
+                        statusMessage = "Storage role rolled back: " .. tostring(auditError)
+                    else
+                        backupStatusCheckedAt = -100
+                        statusMessage = storage.ROLE_NAMES[nextRole] or "Storage unassigned"
+                    end
+                end
+            end
+        end
+    elseif action == "storage_alias" then
+        local selected
+        for _, disk in ipairs(backupStatuses(true)) do
+            if disk.key == payload then
+                selected = disk
+                break
+            end
+        end
+        if selected then
+            beginTextInput(
+                "storage_alias",
+                "NAME STORAGE DISK",
+                "FRIENDLY NAME SUCH AS BLACK, GREEN, OR RED",
+                selected.alias,
+                false,
+                nil,
+                16
+            )
+            textInput.storageKey = selected.key
+        end
+    elseif action == "request_storage_migrate" then
+        confirmation = {
+            action = "storage_migrate_confirm",
+            payload = payload,
+            title = "MOVE LIVE DATA OFF COMPUTER?",
+            detail = "A VERIFIED RECOVERY COPY STAYS INTERNAL.",
+        }
+    elseif action == "storage_migrate_confirm" then
+        local migrated, migrateResult = storage.migrateInternal(config, state)
+        if not migrated then
+            statusMessage = "Data migration failed: " .. tostring(migrateResult)
+            addActivity(statusMessage, colors.red)
+        else
+            security.recordAudit(
+                state,
+                "storage_data_migrated",
+                nil,
+                tostring(migrateResult.path) .. " // freed " .. tostring(migrateResult.freed) .. " bytes"
+            )
+            local saved, saveError = persist(true)
+            if not saved then
+                state.paused = true
+                statusMessage = "Migration saved externally, but audit save failed: " .. tostring(saveError)
+            else
+                statusMessage = "Live data moved; freed " .. storageAmount(migrateResult.freed)
+                addActivity(statusMessage, colors.lime)
+                backupStatusCheckedAt = -100
+            end
+        end
     elseif action == "displays_prev" then
         displayPage = math.max(1, displayPage - 1)
     elseif action == "displays_next" then
@@ -2749,7 +4450,7 @@ while running do
         renderAll()
         renderTimer = os.startTimer(0.5)
     elseif event[1] == "timer" and event[2] == backupTimer then
-        local mirrored, result = storage.mirror(state, lastSaveStatus)
+        local mirrored, result = storage.mirror(state, lastSaveStatus, config)
         if mirrored then
             lastSaveStatus = result
             backupStatusCheckedAt = -100

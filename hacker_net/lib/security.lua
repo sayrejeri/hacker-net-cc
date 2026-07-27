@@ -2,10 +2,12 @@ local common = dofile("/hacker_net/lib/common.lua")
 
 local security = {}
 
-security.SCHEMA = 3
+security.SCHEMA = 4
 security.INVITE_TTL_MS = 10 * 60 * 1000
 security.TRANSFER_TTL_MS = 10 * 60 * 1000
 security.TRANSFER_COOLDOWN_MS = 30 * 60 * 1000
+security.QUICK_LOGIN_TTL_MS = 2 * 60 * 1000
+security.COMMUNITY_IDLE_MS = 5 * 60 * 1000
 security.SUSPICIOUS_LIFETIME = 1000000000
 
 local function numericId(value)
@@ -36,6 +38,22 @@ function security.normalizeCode(value)
     value = trim(value):upper()
     value = value:gsub("[^A-Z0-9%-]", "")
     return value:sub(1, 24)
+end
+
+function security.normalizeCommunityCode(value)
+    return tostring(value or ""):gsub("%D", ""):sub(1, 8)
+end
+
+function security.displayCommunityCode(value)
+    local code = security.normalizeCommunityCode(value)
+    if #code <= 4 then
+        return code
+    end
+    return code:sub(1, 4) .. "-" .. code:sub(5, 8)
+end
+
+function security.normalizePin(value)
+    return tostring(value or ""):gsub("%D", ""):sub(1, 6)
 end
 
 -- CC:Tweaked Rednet is not encrypted, so this digest is intentionally described
@@ -112,6 +130,14 @@ function security.normalizeAccount(account, key)
     account.clientSecret = type(account.clientSecret) == "string"
         and account.clientSecret ~= "" and account.clientSecret or nil
     account.lastTransferAt = tonumber(account.lastTransferAt)
+    account.communityOnly = account.communityOnly == true
+    account.communityCodeVerifier = type(account.communityCodeVerifier) == "string"
+        and account.communityCodeVerifier ~= "" and account.communityCodeVerifier or nil
+    account.communityCodeCreatedAt = tonumber(account.communityCodeCreatedAt)
+    account.pinSalt = type(account.pinSalt) == "string" and account.pinSalt ~= ""
+        and account.pinSalt or nil
+    account.pinVerifier = type(account.pinVerifier) == "string" and account.pinVerifier ~= ""
+        and account.pinVerifier or nil
     return account
 end
 
@@ -125,9 +151,26 @@ function security.normalizeState(state)
     state.transferCodes = type(state.transferCodes) == "table" and state.transferCodes or {}
     state.deniedTerminals = type(state.deniedTerminals) == "table" and state.deniedTerminals or {}
     state.revokedComputers = type(state.revokedComputers) == "table" and state.revokedComputers or {}
+    state.communityCodeIndex = type(state.communityCodeIndex) == "table"
+        and state.communityCodeIndex or {}
+    state.quickLoginCodes = type(state.quickLoginCodes) == "table"
+        and state.quickLoginCodes or {}
+    state.communityTerminals = type(state.communityTerminals) == "table"
+        and state.communityTerminals or {}
+    state.communityTerminalRequests = type(state.communityTerminalRequests) == "table"
+        and state.communityTerminalRequests or {}
+    state.communityAccountRequests = type(state.communityAccountRequests) == "table"
+        and state.communityAccountRequests or {}
     state.nextAuditId = math.max(1, math.floor(tonumber(state.nextAuditId) or (#state.auditLog + 1)))
     for key, account in pairs(state.accounts) do
         security.normalizeAccount(account, key)
+        if account.communityCodeVerifier then
+            state.communityCodeIndex[account.communityCodeVerifier] = account.id
+        end
+    end
+    for _, terminal in pairs(state.communityTerminals) do
+        terminal.status = terminal.status == "revoked" and "revoked" or "active"
+        terminal.sessionAccountId = nil
     end
     return state
 end
@@ -181,7 +224,9 @@ function security.recordPurchase(account, purchaseType, itemId, details)
 end
 
 local function codeExists(state, code)
-    return state.inviteCodes[code] ~= nil or state.transferCodes[code] ~= nil
+    return state.inviteCodes[code] ~= nil
+        or state.transferCodes[code] ~= nil
+        or state.quickLoginCodes[code] ~= nil
 end
 
 local function newCode(state, prefix, hostSecret)
@@ -208,6 +253,197 @@ function security.cleanup(state, now)
             state.transferCodes[code] = nil
         end
     end
+    for code, quick in pairs(state.quickLoginCodes or {}) do
+        if tonumber(quick.expiresAt) and tonumber(quick.expiresAt) <= now then
+            state.quickLoginCodes[code] = nil
+        end
+    end
+end
+
+local function numericCode(length)
+    local source = common.randomToken(math.max(12, length * 2))
+    local output = {}
+    for index = 1, length do
+        local digit = tonumber(source:sub(index, index), 16)
+        if digit == nil then
+            digit = (source:byte(index) or index) % 10
+        end
+        output[index] = tostring(digit % 10)
+    end
+    return table.concat(output)
+end
+
+local function communityVerifier(hostSecret, code)
+    return security.keyedDigest(
+        hostSecret,
+        "COMMUNITY|" .. security.normalizeCommunityCode(code)
+    )
+end
+
+function security.issueCommunityCode(state, account, hostSecret, now)
+    now = tonumber(now) or common.now()
+    state.communityCodeIndex = type(state.communityCodeIndex) == "table"
+        and state.communityCodeIndex or {}
+    if account.communityCodeVerifier then
+        state.communityCodeIndex[account.communityCodeVerifier] = nil
+    end
+    for _ = 1, 30 do
+        local code = numericCode(8)
+        local verifier = communityVerifier(hostSecret, code)
+        if not state.communityCodeIndex[verifier] then
+            account.communityCodeVerifier = verifier
+            account.communityCodeCreatedAt = now
+            state.communityCodeIndex[verifier] = account.id
+            return security.displayCommunityCode(code)
+        end
+    end
+    return nil, "Could not generate a unique Community Access Code"
+end
+
+function security.findAccountByCommunityCode(state, hostSecret, requestedCode)
+    local code = security.normalizeCommunityCode(requestedCode)
+    if #code ~= 8 then
+        return nil, "Community Access Code must contain eight digits"
+    end
+    local verifier = communityVerifier(hostSecret, code)
+    local accountId = state.communityCodeIndex and state.communityCodeIndex[verifier]
+    if not accountId then
+        return nil, "Community Access Code was not recognized"
+    end
+    local account = security.findAccount(state, accountId)
+    if not account or account.communityCodeVerifier ~= verifier then
+        state.communityCodeIndex[verifier] = nil
+        return nil, "Community Access Code is no longer valid"
+    end
+    return account
+end
+
+function security.setPin(account, hostSecret, requestedPin)
+    local pin = security.normalizePin(requestedPin)
+    if #pin ~= 6 then
+        return false, "PIN must contain exactly six digits"
+    end
+    local salt = common.randomToken(12)
+    account.pinSalt = salt
+    account.pinVerifier = security.keyedDigest(
+        hostSecret,
+        table.concat({ "PIN", tostring(account.id), salt, pin }, "|")
+    )
+    account.pinChangedAt = common.now()
+    return true
+end
+
+function security.verifyPin(account, hostSecret, requestedPin)
+    local pin = security.normalizePin(requestedPin)
+    if #pin ~= 6 or not account.pinSalt or not account.pinVerifier then
+        return false
+    end
+    local expected = security.keyedDigest(
+        hostSecret,
+        table.concat({ "PIN", tostring(account.id), account.pinSalt, pin }, "|")
+    )
+    return expected == account.pinVerifier
+end
+
+function security.createQuickLogin(state, account, hostSecret, now)
+    now = tonumber(now) or common.now()
+    state.quickLoginCodes = type(state.quickLoginCodes) == "table"
+        and state.quickLoginCodes or {}
+    security.cleanup(state, now)
+    for code, quick in pairs(state.quickLoginCodes) do
+        if quick.accountId == account.id then
+            state.quickLoginCodes[code] = nil
+        end
+    end
+    for _ = 1, 30 do
+        local code = "QL-" .. numericCode(6)
+        if not codeExists(state, code) then
+            state.quickLoginCodes[code] = {
+                code = code,
+                accountId = account.id,
+                createdAt = now,
+                expiresAt = now + security.QUICK_LOGIN_TTL_MS,
+                usesRemaining = 1,
+            }
+            return state.quickLoginCodes[code]
+        end
+    end
+    return nil, "Could not generate a Quick Login code"
+end
+
+function security.consumeQuickLogin(state, requestedCode, now)
+    now = tonumber(now) or common.now()
+    security.cleanup(state, now)
+    local code = security.normalizeCode(requestedCode)
+    local quick = state.quickLoginCodes and state.quickLoginCodes[code]
+    if not quick then
+        return nil, "Quick Login code is invalid or expired"
+    end
+    state.quickLoginCodes[code] = nil
+    local account = security.findAccount(state, quick.accountId)
+    if not account then
+        return nil, "Quick Login account was not found"
+    end
+    return account, quick
+end
+
+function security.queueCommunityTerminal(state, computerId, requestedName, now)
+    now = tonumber(now) or common.now()
+    local key = tostring(numericId(computerId) or computerId)
+    local active = state.communityTerminals[key]
+    if active and active.status == "active" then
+        active.lastSeenAt = now
+        return active, false, true
+    end
+    local request = state.communityTerminalRequests[key]
+    if request then
+        request.lastSeenAt = now
+        request.name = common.sanitizeName(requestedName, request.name)
+        return request, false, false
+    end
+    request = {
+        computerId = numericId(computerId),
+        name = common.sanitizeName(requestedName, "Community Terminal"),
+        requestedAt = now,
+        lastSeenAt = now,
+        type = "community",
+    }
+    state.communityTerminalRequests[key] = request
+    return request, true, false
+end
+
+function security.approveCommunityTerminal(state, computerId, name, now)
+    now = tonumber(now) or common.now()
+    local key = tostring(numericId(computerId) or computerId)
+    local request = state.communityTerminalRequests[key]
+    local terminal = state.communityTerminals[key] or {}
+    terminal.computerId = numericId(computerId)
+    terminal.name = common.sanitizeName(
+        name or (request and request.name),
+        "Community Terminal"
+    )
+    terminal.status = "active"
+    terminal.approvedAt = terminal.approvedAt or now
+    terminal.lastSeenAt = now
+    terminal.sessionAccountId = nil
+    state.communityTerminals[key] = terminal
+    state.communityTerminalRequests[key] = nil
+    return terminal
+end
+
+function security.setCommunityTerminalStatus(state, computerId, status)
+    local key = tostring(numericId(computerId) or computerId)
+    local terminal = state.communityTerminals[key]
+    if not terminal then
+        return false, "Community terminal was not found"
+    end
+    if status ~= "active" and status ~= "revoked" then
+        return false, "Invalid community terminal status"
+    end
+    terminal.status = status
+    terminal.sessionAccountId = nil
+    terminal.statusChangedAt = common.now()
+    return true
 end
 
 function security.createInvite(state, hostSecret, now)
@@ -259,6 +495,7 @@ function security.queueJoin(state, computerId, displayName, now)
         displayName = common.sanitizeName(displayName, "Node " .. key),
         requestedAt = now,
         lastSeenAt = now,
+        type = "personal",
     }
     state.joinRequests[key] = request
     return request, true
@@ -347,6 +584,7 @@ function security.applyTransfer(state, accountId, newComputerId, method, now)
     state.accounts[oldKey] = nil
     state.accounts[newKey] = account
     account.computerId = newComputerId
+    account.communityOnly = false
     appendUnique(account.computerHistory, oldComputerId)
     appendUnique(account.computerHistory, newComputerId)
     if oldComputerId and oldComputerId ~= newComputerId then

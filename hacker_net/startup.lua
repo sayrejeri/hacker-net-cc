@@ -6,7 +6,9 @@ if not config then
     config = common.loadConfig()
 end
 
-if not config or (config.role ~= "host" and config.role ~= "client") then
+if not config or (config.role ~= "host"
+    and config.role ~= "client"
+    and config.role ~= "community") then
     printError("Hacker Net is not configured.")
     print("Run: /hacker_net/configure.lua")
     return
