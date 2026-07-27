@@ -44,6 +44,17 @@ function common.clamp(value, minimum, maximum)
     return value
 end
 
+function common.buttonTextRow(y1, y2)
+    return math.ceil((tonumber(y1) + tonumber(y2)) / 2)
+end
+
+function common.terminalUsesGameScreen(monitorCount, mirrorConfigured, useTerminal)
+    if (tonumber(monitorCount) or 0) <= 0 then
+        return true
+    end
+    return mirrorConfigured == true and useTerminal == true
+end
+
 function common.round(value)
     return math.floor((tonumber(value) or 0) + 0.5)
 end

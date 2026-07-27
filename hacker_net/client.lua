@@ -207,7 +207,7 @@ local function button(target, display, key, x1, y1, x2, y2, label, background, e
     writeAt(
         target,
         x1 + math.max(0, math.floor((width - #text) / 2)),
-        math.floor((y1 + y2) / 2),
+        common.buttonTextRow(y1, y2),
         text,
         enabled == false and colors.lightGray or colors.black,
         background
@@ -467,11 +467,12 @@ local function drawNetwork(target, display)
         end
     end
 
-    local buttonY = math.max(4, height - 3)
+    local buttonY = math.max(4, height - 4)
+    local buttonBottom = math.min(height - 2, buttonY + 2)
     local each = math.floor((width - 4) / 3)
-    button(target, display, "reconnect", 2, buttonY, 1 + each, buttonY + 1, "RECONNECT", colors.lightBlue, true)
-    button(target, display, "configure", 3 + each, buttonY, 2 + each * 2, buttonY + 1, "MONITORS", colors.purple, true)
-    button(target, display, "update", 4 + each * 2, buttonY, width - 1, buttonY + 1, "UPDATE", colors.cyan, true)
+    button(target, display, "reconnect", 2, buttonY, 1 + each, buttonBottom, "RECONNECT", colors.lightBlue, true)
+    button(target, display, "configure", 3 + each, buttonY, 2 + each * 2, buttonBottom, "MONITORS", colors.purple, true)
+    button(target, display, "update", 4 + each * 2, buttonY, width - 1, buttonBottom, "UPDATE", colors.cyan, true)
     drawNavigation(target, display, width, height)
 end
 
@@ -506,19 +507,49 @@ local function renderOn(target, name, role)
     end
 end
 
+local function activeMonitorCount()
+    local count = 0
+    for name, role in pairs(config.monitors or {}) do
+        if role ~= "off" and peripheral.getType(name) == "monitor" then
+            count = count + 1
+        end
+    end
+    return count
+end
+
+local function renderTerminalStatus(monitorCount)
+    local width, height = nativeTerm.getSize()
+    local status = connected and (server.paused and "PAUSED" or "ONLINE") or "OFFLINE"
+    local statusColor = not connected and colors.red or server.paused and colors.orange or colors.lime
+
+    nativeTerm.setBackgroundColor(colors.black)
+    nativeTerm.setTextColor(colors.white)
+    nativeTerm.clear()
+    writeAt(nativeTerm, 1, 1, string.rep(" ", width), colors.white, colors.blue)
+    writeAt(nativeTerm, 2, 1, "HACKER NET // CLIENT", colors.cyan, colors.blue, math.max(1, width - 2))
+    writeAt(nativeTerm, 2, 3, "STATUS", colors.cyan)
+    writeAt(nativeTerm, 13, 3, status, statusColor, colors.black, math.max(1, width - 13))
+    writeAt(nativeTerm, 2, 4, "COMPUTER", colors.cyan)
+    writeAt(nativeTerm, 13, 4, "#" .. tostring(os.getComputerID()), colors.white, colors.black, math.max(1, width - 13))
+    writeAt(nativeTerm, 2, 5, "HOST", colors.cyan)
+    writeAt(nativeTerm, 13, 5, serverId and ("#" .. tostring(serverId)) or "SEARCHING", colors.white, colors.black, math.max(1, width - 13))
+    writeAt(nativeTerm, 2, 6, "MONITORS", colors.cyan)
+    writeAt(nativeTerm, 13, 6, tostring(monitorCount) .. " ACTIVE", colors.white, colors.black, math.max(1, width - 13))
+    if height >= 8 then
+        writeAt(nativeTerm, 2, 8, "Game UI is running on the monitor.", colors.lightGray, colors.black, math.max(1, width - 2))
+    end
+    if height >= 10 then
+        writeAt(nativeTerm, 2, 10, "M monitors  U update  Q exit", colors.cyan, colors.black, math.max(1, width - 2))
+    end
+end
+
 local function renderAll()
     hitboxes = {}
-    if config.useTerminal ~= false then
+    local monitorCount = activeMonitorCount()
+    if common.terminalUsesGameScreen(monitorCount, config.terminalMirrorConfigured, config.useTerminal) then
         renderOn(nativeTerm, "__terminal", "mirror")
     else
-        nativeTerm.setBackgroundColor(colors.black)
-        nativeTerm.setTextColor(connected and colors.lime or colors.red)
-        nativeTerm.clear()
-        nativeTerm.setCursorPos(1, 1)
-        nativeTerm.write("Hacker Net " .. (connected and "online" or "offline"))
-        nativeTerm.setCursorPos(1, 2)
-        nativeTerm.setTextColor(colors.lightGray)
-        nativeTerm.write("Press M for monitors, Q to exit.")
+        renderTerminalStatus(monitorCount)
     end
 
     for name, role in pairs(config.monitors or {}) do
@@ -616,7 +647,8 @@ while running do
     elseif event[1] == "monitor_touch" then
         handleTouch(event[2], event[3], event[4])
         renderAll()
-    elseif event[1] == "mouse_click" and config.useTerminal ~= false then
+    elseif event[1] == "mouse_click"
+        and common.terminalUsesGameScreen(activeMonitorCount(), config.terminalMirrorConfigured, config.useTerminal) then
         handleTouch("__terminal", event[3], event[4])
         renderAll()
     elseif event[1] == "key" then

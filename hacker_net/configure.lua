@@ -102,7 +102,9 @@ else
     config.playerName = common.sanitizeName(ask("Your in-game/display name", existing.playerName or "Operator"), "Operator")
     config.hostId = tonumber(existing.hostId)
     config.hostPinned = existing.hostPinned == true
-    config.useTerminal = yesNo("Use this computer terminal as a game screen", existing.useTerminal ~= false)
+    local mirrorDefault = existing.terminalMirrorConfigured == true and existing.useTerminal == true
+    config.useTerminal = yesNo("Mirror game UI here when a monitor is active", mirrorDefault)
+    config.terminalMirrorConfigured = true
     configureMonitors(config, { "main", "cores", "leaderboard", "stats", "status", "mirror", "off" })
     os.setComputerLabel("Hacker Net - " .. config.playerName)
 end

@@ -4,6 +4,13 @@ Hacker Net is a server-wide clicker game for CC:Tweaked in All The Mods 10. One 
 
 The visual direction is inspired by neon terminal and light-cycle interfaces such as LDDestroier's TRON program, while Hacker Net's code, economy, screens, and host-authoritative clicker mechanics are original.
 
+## v0.2.2 hotfix
+
+- Corrected the Network button layout so its labels sit on a true middle row
+- Made connected monitors the default game display instead of mirroring onto the computer
+- Added a compact client status screen with computer, host, and monitor information
+- Kept the computer terminal as an automatic full-game fallback when no active monitor is available
+
 ## v0.2.1 hotfix
 
 - Fixed fresh installs failing when Lua passed `string.gsub`'s replacement count into `fs.combine`
@@ -128,7 +135,7 @@ The host screen also provides touch buttons for pause, save, and update.
 5. Enter the host's network name.
 6. Assign each detected monitor a role and text scale.
 
-The first monitor defaults to `main`. Extra monitors can continuously show cores, the leaderboard, personal stats, or network status. Rerun `/hacker_net/configure.lua client` or press `M` to change the layout later.
+The first monitor defaults to `main`. Extra monitors can continuously show cores, the leaderboard, personal stats, or network status. While a monitor is active, the computer shows a compact connection/status screen unless terminal mirroring is deliberately enabled. If every monitor is disconnected or turned off, the computer automatically becomes the game screen. Rerun `/hacker_net/configure.lua client` or press `M` to change the layout later.
 
 ### Client controls
 
